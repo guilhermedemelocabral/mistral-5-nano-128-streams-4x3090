@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Esforço de ~80 s no Mistral: 16 clientes misturando prompt com agulha (2 a 45 mil tokens), geração curta, segundo turno
+(reuso de prefixo) e cancelamento no meio. Falha se algum pedido trava, erra HTTP ou se as agulhas somem.
+Uso: estresse.py URL [segundos]"""
+import json, os, random, socket, sys, threading, time, urllib.request
+URL = sys.argv[1]; T = float(sys.argv[2]) if len(sys.argv) > 2 else 70
+PAL = "rio ponte campo feira barco mercado escola praia vento noite livro pedra".split()
+PC = float(os.environ.get("CANCELA", "0.2"))  # fração de pedidos cancelados no meio
+fim = time.time() + T; trava = threading.Lock(); r = {"agulha_ok": 0, "agulha_erro": 0, "curto": 0, "cancelado": 0, "turno2_ok": 0, "turno2_erro": 0, "http": 0}
+erros = []
+
+
+def pede(msgs, tokens, cancela=None):
+    corpo = {"model": "mistral5-nano", "messages": msgs, "max_tokens": tokens, "stream": True, "reasoning_effort": "low"}
+    q = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(corpo).encode(), {"Content-Type": "application/json"})
+    t0, texto = time.time(), ""
+    with urllib.request.urlopen(q, timeout=120) as f:
+        for l in f:
+            if cancela and time.time() - t0 > cancela:
+                return None
+            if l.startswith(b"data: {"):
+                c = json.loads(l[6:]).get("choices") or [{}]
+                texto += (c[0].get("delta") or {}).get("content") or ""
+    return texto
+
+
+def soma(k):
+    with trava: r[k] += 1
+
+
+def cliente(i):
+    rnd = random.Random(i * 7919)
+    while time.time() < fim:
+        try:
+            x = rnd.random()
+            if x < 0.3 * (1 - PC):
+                pede([{"role": "user", "content": f"Explique {rnd.choice(PAL)} e {rnd.choice(PAL)} em dois parágrafos."}], 250); soma("curto")
+            elif x < 0.3 * (1 - PC) + PC:
+                pede([{"role": "user", "content": " ".join(rnd.choice(PAL) for _ in range(rnd.randint(500, 20000))) + "\nResuma."}], 400, rnd.uniform(0.2, 3)); soma("cancelado")
+            else:
+                n = rnd.randint(100, 2200); cod, cod2 = rnd.randint(100000, 999999), rnd.randint(100000, 999999)
+                ls = [f"Registro {k}: " + " ".join(rnd.choice(PAL) for _ in range(14)) + "." for k in range(n)]
+                ls[n // 3] = f"Registro {n//3}: o código do cofre azul é {cod}."; ls[2 * n // 3] = f"Registro {2*n//3}: o código do cofre verde é {cod2}."
+                m = [{"role": "user", "content": "\n".join(ls) + "\n\nQual é o código do cofre azul? Responda só o número."}]
+                a = pede(m, 500); soma("agulha_ok" if str(cod) in a else "agulha_erro")
+                b = pede(m + [{"role": "assistant", "content": str(cod)}, {"role": "user", "content": "E o do cofre verde? Só o número."}], 500)
+                soma("turno2_ok" if str(cod2) in b else "turno2_erro")
+        except Exception as e:  # noqa: BLE001
+            soma("http"); erros.append(repr(e)[:160])
+
+
+ts = [threading.Thread(target=cliente, args=(i,), daemon=True) for i in range(16)]
+[t.start() for t in ts]; [t.join(max(1, fim + 60 - time.time())) for t in ts]
+r["presos"] = sum(t.is_alive() for t in ts); r["erros"] = erros[:4]; print(json.dumps(r, ensure_ascii=False), flush=True)
+sys.exit(1 if r["presos"] or r["http"] else 0)

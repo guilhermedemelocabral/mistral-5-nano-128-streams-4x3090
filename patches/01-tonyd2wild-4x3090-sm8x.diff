@@ -1,0 +1,2422 @@
+diff --git a/vllm/config/model.py b/vllm/config/model.py
+index 709c777..05e1018 100644
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -1521,6 +1521,7 @@ class ModelConfig:
+                 "moe_wna16",
+                 "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+                 "mistral_bf16_mxfp4_mxfp8_routed_experts",
++                "mistral_w8a16_mxfp4_routed_experts",
+                 "modelopt",
+                 "modelopt_fp4",
+                 "modelopt_mxfp8",
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 6f898f8..034fb5f 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++
+ import torch
+ from torch.distributed import ProcessGroup
+ 
+@@ -96,6 +98,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
+             FlashInferPcieIpcAllReduce,
+         )
++        from vllm.distributed.device_communicators.nvlink_phb_all_reduce import (
++            NvlinkPhbAllReduce,
++        )
+         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+         from vllm.distributed.device_communicators.quick_all_reduce import (
+             QuickAllReduce,
+@@ -116,6 +121,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+         self.fi_ar_comm: FlashInferAllReduce | None = None
+         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
++        self.nvlink_phb_ar_comm: NvlinkPhbAllReduce | None = None
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -147,6 +153,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
+                 device=self.device,
+             )
+ 
++        if (
++            os.environ.get("VLLM_NVLINK_PHB_ALLREDUCE", "0") == "1"
++            and self.world_size == 4
++            and unique_name.startswith("tp")
++            and not envs.VLLM_BATCH_INVARIANT
++        ):
++            self.nvlink_phb_ar_comm = NvlinkPhbAllReduce(
++                group=self.cpu_group,
++                device=self.device,
++            )
++
+         if self.use_aiter_allreduce and self.world_size > 1:
+             self.aiter_ar_comm = AiterCustomAllreduce(
+                 group=self.cpu_group,
+@@ -326,6 +343,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         depends on the input tensor.
+         """
+         all_potential_ar_backends = [
++            "NVLINK_PHB",
+             "FLASHINFER_PCIE_IPC",
+             "FLASHINFER",
+             "NCCL_SYMM_MEM",
+@@ -336,6 +354,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             "PYNCCL",
+         ]
+         enabled_ar_backends: list[str] = []
++        if (
++            self.nvlink_phb_ar_comm is not None
++            and not self.nvlink_phb_ar_comm.disabled
++        ):
++            enabled_ar_backends.append("NVLINK_PHB")
+         if (
+             self.fi_pcie_ipc_ar_comm is not None
+             and not self.fi_pcie_ipc_ar_comm.disabled
+@@ -422,6 +445,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+             out = qr_comm.quick_all_reduce(input_)
+             assert out is not None
+             return out
++        nvlink_phb_ar_comm = self.nvlink_phb_ar_comm
++        if nvlink_phb_ar_comm is not None and nvlink_phb_ar_comm.should_use(input_):
++            return nvlink_phb_ar_comm.all_reduce(input_)
+         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+@@ -889,6 +915,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         if self.fi_ar_comm is not None:
+             self.fi_ar_comm.destroy()
+             self.fi_ar_comm = None
++        if self.nvlink_phb_ar_comm is not None:
++            self.nvlink_phb_ar_comm.destroy()
++            self.nvlink_phb_ar_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+diff --git a/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py b/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py
+new file mode 100644
+index 0000000..c59a2a5
+--- /dev/null
++++ b/vllm/distributed/device_communicators/nvlink_phb_all_reduce.py
+@@ -0,0 +1,627 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Hierarchical NVLink + zero-copy pinned-host all-reduce for 2x NVLink-paired TP4.
++
++Designed for topologies like 4x RTX 3090 where GPU0<->GPU1 and GPU2<->GPU3 have
++NVLink P2P access, while cross-pair traffic traverses a PCIe host bridge without
++P2P (`can_device_access_peer == False`). Uses CUDA IPC within each NVLink pair
++and a shared POSIX mmap'd `cudaHostRegisterMapped` buffer across pairs, with a
++2-channel split so all 4 GPUs drive NVLink and PCIe in parallel.
++"""
++
++import ctypes
++import glob
++import mmap
++import os
++import sys
++import uuid
++
++import torch
++import torch.distributed as dist
++from torch.distributed import ProcessGroup
++
++from vllm.distributed.parallel_state import in_the_same_node_as
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++
++logger = init_logger(__name__)
++
++_NUM_SLOTS = 8
++_MAX_CTAS = 16
++_MAX_BYTES = 512 * 1024  # 512 KiB
++_SLOT_STRIDE_VEC = _MAX_BYTES // 16
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_char * 64)]
++
++
++_CUDA_SRC = r"""
++typedef unsigned int uint32_t;
++typedef unsigned short uint16_t;
++
++struct __align__(16) u4_t { uint32_t x, y, z, w; };
++
++__device__ __forceinline__ float bf16_to_f32(uint16_t h) {
++    uint32_t u = ((uint32_t)h) << 16;
++    return __uint_as_float(u);
++}
++__device__ __forceinline__ uint16_t f32_to_bf16(float f) {
++    uint16_t h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++}
++__device__ __forceinline__ float fp16_to_f32(uint16_t h) {
++    float f;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
++    return f;
++}
++__device__ __forceinline__ uint16_t f32_to_fp16(float f) {
++    uint16_t h;
++    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
++    return h;
++}
++template<bool IS_BF16>
++__device__ __forceinline__ void add_vec8(u4_t a, u4_t b, u4_t &out) {
++    uint16_t *pa = (uint16_t *)&a;
++    uint16_t *pb = (uint16_t *)&b;
++    uint16_t *po = (uint16_t *)&out;
++    #pragma unroll
++    for (int i = 0; i < 8; i++) {
++        if constexpr (IS_BF16) {
++            po[i] = f32_to_bf16(bf16_to_f32(pa[i]) + bf16_to_f32(pb[i]));
++        } else {
++            po[i] = f32_to_fp16(fp16_to_f32(pa[i]) + fp16_to_f32(pb[i]));
++        }
++    }
++}
++__device__ __forceinline__ void st_rel_sys(volatile uint32_t *ptr, uint32_t val) {
++    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
++}
++__device__ __forceinline__ uint32_t ld_acq_sys(volatile uint32_t *ptr) {
++    uint32_t val;
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
++    return val;
++}
++__device__ __forceinline__ void st_rel_gpu(volatile uint32_t *ptr, uint32_t val) {
++    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
++}
++__device__ __forceinline__ uint32_t ld_acq_gpu(volatile uint32_t *ptr) {
++    uint32_t val;
++    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
++    return val;
++}
++
++#define NUM_SLOTS 8
++#define MAX_CTAS 16
++
++template<bool IS_BF16>
++__device__ __forceinline__ void allreduce_2chan_impl(
++    const u4_t * __restrict__ inp,
++    u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in,
++    u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out,
++    u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags,
++    volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf,
++    volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec,
++    int slot_stride_vec,
++    int pair_id,
++    int lane_id
++) {
++    int bid = blockIdx.x;
++    int gdim = gridDim.x;
++    int tid = threadIdx.x;
++    int bdim = blockDim.x;
++
++    __shared__ uint32_t s_seq;
++    if (tid == 0) {
++        s_seq = seq_counters[bid] + 1;
++    }
++    __syncthreads();
++    uint32_t seq = s_seq;
++    uint32_t slot = seq & (NUM_SLOTS - 1);
++
++    int chunk = (n_vec + gdim - 1) / gdim;
++    int start = bid * chunk;
++    int end = start + chunk;
++    if (end > n_vec) end = n_vec;
++
++    int slot_off = slot * slot_stride_vec;
++    int flag_in_idx = (slot * 2 + 0) * MAX_CTAS + bid;
++    int flag_out_idx = (slot * 2 + 1) * MAX_CTAS + bid;
++    int host_stride_vec = NUM_SLOTS * slot_stride_vec;
++    u4_t *my_host = host_buf + pair_id * host_stride_vec + slot_off;
++    u4_t *other_host = host_buf + (1 - pair_id) * host_stride_vec + slot_off;
++    volatile uint32_t *my_hflag = host_flags + (pair_id * NUM_SLOTS + slot) * MAX_CTAS + bid;
++    volatile uint32_t *other_hflag = host_flags + ((1 - pair_id) * NUM_SLOTS + slot) * MAX_CTAS + bid;
++
++    int owner = bid & 1;
++    if (lane_id != owner) {
++        u4_t *dst = my_ipc_in + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            dst[i] = inp[i];
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_gpu(&peer_nv_flags[flag_in_idx], seq);
++            while (ld_acq_gpu(&my_nv_flags[flag_out_idx]) < seq) {}
++        }
++        __syncthreads();
++        u4_t *src = my_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            out[i] = src[i];
++        }
++    } else {
++        if (tid == 0) {
++            while (ld_acq_gpu(&my_nv_flags[flag_in_idx]) < seq) {}
++        }
++        __syncthreads();
++        u4_t *pin = peer_ipc_in + slot_off;
++        u4_t *local_tmp = my_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            u4_t s;
++            add_vec8<IS_BF16>(inp[i], pin[i], s);
++            local_tmp[i] = s;
++            my_host[i] = s;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_sys(my_hflag, seq);
++            while (ld_acq_sys(other_hflag) < seq) {}
++        }
++        __syncthreads();
++        u4_t *pout = peer_ipc_out + slot_off;
++        for (int i = start + tid; i < end; i += bdim) {
++            u4_t tot;
++            add_vec8<IS_BF16>(local_tmp[i], other_host[i], tot);
++            out[i] = tot;
++            pout[i] = tot;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            __threadfence_system();
++            st_rel_gpu(&peer_nv_flags[flag_out_idx], seq);
++        }
++    }
++    if (tid == 0) {
++        seq_counters[bid] = seq;
++    }
++}
++
++extern "C" __global__ void allreduce_2chan_bf16(
++    const u4_t * __restrict__ inp, u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in, u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out, u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags, volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf, volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec, int slot_stride_vec, int pair_id, int lane_id
++) {
++    allreduce_2chan_impl<true>(
++        inp, out, my_ipc_in, peer_ipc_in, my_ipc_out, peer_ipc_out,
++        my_nv_flags, peer_nv_flags, host_buf, host_flags, seq_counters,
++        n_vec, slot_stride_vec, pair_id, lane_id
++    );
++}
++
++extern "C" __global__ void allreduce_2chan_fp16(
++    const u4_t * __restrict__ inp, u4_t * __restrict__ out,
++    u4_t * __restrict__ my_ipc_in, u4_t * __restrict__ peer_ipc_in,
++    u4_t * __restrict__ my_ipc_out, u4_t * __restrict__ peer_ipc_out,
++    volatile uint32_t * __restrict__ my_nv_flags, volatile uint32_t * __restrict__ peer_nv_flags,
++    u4_t * __restrict__ host_buf, volatile uint32_t * __restrict__ host_flags,
++    uint32_t * __restrict__ seq_counters,
++    int n_vec, int slot_stride_vec, int pair_id, int lane_id
++) {
++    allreduce_2chan_impl<false>(
++        inp, out, my_ipc_in, peer_ipc_in, my_ipc_out, peer_ipc_out,
++        my_nv_flags, peer_nv_flags, host_buf, host_flags, seq_counters,
++        n_vec, slot_stride_vec, pair_id, lane_id
++    );
++}
++"""
++
++
++def _find_lib(candidates: list[str]) -> str | None:
++    for pattern in candidates:
++        matches = sorted(glob.glob(pattern, recursive=True))
++        if matches:
++            return matches[0]
++    return None
++
++
++class NvlinkPhbAllReduce:
++    """TP4 hierarchical NVLink + mapped-pinned-host all-reduce."""
++
++    def __init__(self, group: ProcessGroup, device: torch.device) -> None:
++        self.disabled = True
++        self.group = group
++        self.device = torch.device(device)
++        self.world_size = dist.get_world_size(group)
++        self.rank = dist.get_rank(group)
++        self.max_bytes = _MAX_BYTES
++
++        self._libc = None
++        self._libcuda = None
++        self._libcudart = None
++        self._my_ipc_base = ctypes.c_void_p()
++        self._peer_ipc_base = ctypes.c_void_p()
++        self._mm: mmap.mmap | None = None
++        self._host_ptr: int = 0
++        self._host_dev_ptr = ctypes.c_void_p()
++        self._mod = ctypes.c_void_p()
++        self._fn_bf16 = ctypes.c_void_p()
++        self._fn_fp16 = ctypes.c_void_p()
++        self._seq_counters: torch.Tensor | None = None
++
++        if self.world_size != 4 or not current_platform.is_cuda():
++            return
++        if not all(in_the_same_node_as(group, source_rank=0)):
++            return
++
++        dev_idx = self.device.index
++        if dev_idx is None:
++            dev_idx = torch.cuda.current_device()
++            self.device = torch.device(f"cuda:{dev_idx}")
++
++        # Gather visible device indices across ranks to inspect NVLink pair topology.
++        all_devs: list[int | None] = [None] * 4
++        dist.all_gather_object(all_devs, dev_idx, group=group)
++        peers = [
++            r
++            for r in range(4)
++            if r != self.rank and torch.cuda.can_device_access_peer(dev_idx, all_devs[r])  # type: ignore[arg-type]
++        ]
++        all_peers: list[list[int] | None] = [None] * 4
++        dist.all_gather_object(all_peers, peers, group=group)
++        if not all(isinstance(p, list) and len(p) == 1 for p in all_peers):
++            return
++        peer = peers[0]
++        # Verify disjoint pairs: peer's peer must be self.rank.
++        if all_peers[peer][0] != self.rank:  # type: ignore[index]
++            return
++
++        nvrtc_path = _find_lib(
++            [
++                f"{sys.prefix}/lib/**/libnvrtc.so*",
++                "/usr/local/cuda/lib64/libnvrtc.so*",
++                "/usr/lib/**/libnvrtc.so*",
++            ]
++        )
++        cudart_path = _find_lib(
++            [
++                f"{sys.prefix}/lib/**/nvidia/cu*/lib/libcudart.so*",
++                f"{sys.prefix}/lib/**/libcudart.so*",
++                "/usr/local/cuda/lib64/libcudart.so*",
++                "/usr/lib/**/libcudart.so*",
++            ]
++        )
++        if nvrtc_path is None or cudart_path is None:
++            logger.warning_once(
++                "NvlinkPhbAllReduce disabled: libnvrtc or libcudart not found."
++            )
++            return
++
++        try:
++            libcuda = ctypes.CDLL("libcuda.so.1")
++            libnvrtc = ctypes.CDLL(nvrtc_path)
++            libcudart = ctypes.CDLL(cudart_path)
++            libc = ctypes.CDLL("libc.so.6")
++        except OSError as exc:
++            logger.warning_once("NvlinkPhbAllReduce disabled: %s", exc)
++            return
++
++        libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
++        libc.shm_open.restype = ctypes.c_int
++        libc.shm_unlink.argtypes = [ctypes.c_char_p]
++        libc.shm_unlink.restype = ctypes.c_int
++        libc.ftruncate.argtypes = [ctypes.c_int, ctypes.c_longlong]
++        libc.ftruncate.restype = ctypes.c_int
++        libc.close.argtypes = [ctypes.c_int]
++
++        libcudart.cudaSetDevice.argtypes = [ctypes.c_int]
++        libcudart.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
++        libcudart.cudaFree.argtypes = [ctypes.c_void_p]
++        libcudart.cudaMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
++        libcudart.cudaIpcGetMemHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++        libcudart.cudaIpcOpenMemHandle.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            _IpcHandle,
++            ctypes.c_uint,
++        ]
++        libcudart.cudaIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
++        libcudart.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
++        libcudart.cudaHostRegister.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_size_t,
++            ctypes.c_uint,
++        ]
++        libcudart.cudaHostUnregister.argtypes = [ctypes.c_void_p]
++        libcudart.cudaHostGetDevicePointer.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++            ctypes.c_uint,
++        ]
++
++        libnvrtc.nvrtcCreateProgram.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_char_p,
++            ctypes.c_char_p,
++            ctypes.c_int,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]
++        libnvrtc.nvrtcCompileProgram.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_int,
++            ctypes.POINTER(ctypes.c_char_p),
++        ]
++        libnvrtc.nvrtcGetCUBINSize.argtypes = [
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_size_t),
++        ]
++        libnvrtc.nvrtcGetCUBIN.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
++        libnvrtc.nvrtcGetProgramLogSize.argtypes = [
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_size_t),
++        ]
++        libnvrtc.nvrtcGetProgramLog.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
++        libnvrtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
++
++        libcuda.cuModuleLoadDataEx.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_char_p,
++            ctypes.c_uint,
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]
++        libcuda.cuModuleUnload.argtypes = [ctypes.c_void_p]
++        libcuda.cuModuleGetFunction.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++            ctypes.c_char_p,
++        ]
++        libcuda.cuLaunchKernel.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_uint,
++            ctypes.c_void_p,
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_void_p,
++        ]
++
++        self._libc = libc
++        self._libcuda = libcuda
++        self._libcudart = libcudart
++
++        pair0 = tuple(sorted([0, all_peers[0][0]]))  # type: ignore[index]
++        self.pair_id = 0 if self.rank in pair0 else 1
++        self.lane_id = 0 if self.rank < peer else 1
++
++        libcudart.cudaSetDevice(dev_idx)
++        _ = torch.empty(1, device=self.device)
++        err = libcudart.cudaDeviceEnablePeerAccess(all_devs[peer], 0)  # type: ignore[arg-type]
++        if err not in (0, 704):
++            logger.warning_once("NvlinkPhbAllReduce peer access err=%d", err)
++            return
++
++        # Compile sm_XX kernel via NVRTC matching current GPU capability.
++        major, minor = torch.cuda.get_device_capability(dev_idx)
++        arch_opt = f"--gpu-architecture=sm_{major}{minor}".encode()
++        prog = ctypes.c_void_p()
++        if libnvrtc.nvrtcCreateProgram(
++            ctypes.byref(prog), _CUDA_SRC.encode(), b"ar_phb.cu", 0, None, None
++        ) != 0:
++            return
++        opts = (ctypes.c_char_p * 1)(arch_opt)
++        if libnvrtc.nvrtcCompileProgram(prog, 1, opts) != 0:
++            sz = ctypes.c_size_t()
++            libnvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(sz))
++            buf = ctypes.create_string_buffer(sz.value)
++            libnvrtc.nvrtcGetProgramLog(prog, buf)
++            logger.warning_once(
++                "NvlinkPhbAllReduce NVRTC compile failed: %s", buf.value.decode()
++            )
++            libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
++            return
++        sz = ctypes.c_size_t()
++        libnvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(sz))
++        cubin = ctypes.create_string_buffer(sz.value)
++        libnvrtc.nvrtcGetCUBIN(prog, cubin)
++        libnvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
++        if libcuda.cuModuleLoadDataEx(
++            ctypes.byref(self._mod), cubin.raw, 0, None, None
++        ) != 0:
++            return
++        if (
++            libcuda.cuModuleGetFunction(
++                ctypes.byref(self._fn_bf16), self._mod, b"allreduce_2chan_bf16"
++            )
++            != 0
++            or libcuda.cuModuleGetFunction(
++                ctypes.byref(self._fn_fp16), self._mod, b"allreduce_2chan_fp16"
++            )
++            != 0
++        ):
++            return
++
++        # Allocate GPU IPC buffers: [in_slots | out_slots | flags]
++        self._ipc_in_bytes = _NUM_SLOTS * _MAX_BYTES
++        self._ipc_out_bytes = _NUM_SLOTS * _MAX_BYTES
++        ipc_flag_bytes = _NUM_SLOTS * 2 * _MAX_CTAS * 4
++        tot_ipc = self._ipc_in_bytes + self._ipc_out_bytes + ipc_flag_bytes
++        if libcudart.cudaMalloc(ctypes.byref(self._my_ipc_base), tot_ipc) != 0:
++            return
++        libcudart.cudaMemset(self._my_ipc_base, 0, tot_ipc)
++        handle = ctypes.create_string_buffer(64)
++        if libcudart.cudaIpcGetMemHandle(handle, self._my_ipc_base) != 0:
++            return
++
++        handles: list[bytes | None] = [None] * 4
++        dist.all_gather_object(handles, handle.raw, group=group)
++        peer_h = _IpcHandle.from_buffer_copy(handles[peer])  # type: ignore[arg-type]
++        if (
++            libcudart.cudaIpcOpenMemHandle(
++                ctypes.byref(self._peer_ipc_base), peer_h, 1
++            )
++            != 0
++        ):
++            return
++
++        # Shared POSIX shm pinned-mapped buffer across both pairs
++        self._host_buf_bytes = 2 * _NUM_SLOTS * _MAX_BYTES
++        host_flag_bytes = 2 * _NUM_SLOTS * _MAX_CTAS * 4
++        tot_host = self._host_buf_bytes + host_flag_bytes
++        shm_name = (
++            [f"/vllm_ar_phb_{os.getpid()}_{uuid.uuid4().hex[:8]}"]
++            if self.rank == 0
++            else [None]
++        )
++        dist.broadcast_object_list(shm_name, src=0, group=group)
++        shm_b = shm_name[0].encode()  # type: ignore[union-attr]
++        if self.rank == 0:
++            fd = libc.shm_open(shm_b, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
++            assert fd >= 0, "shm_open failed"
++            assert libc.ftruncate(fd, tot_host) == 0
++        else:
++            fd = -1
++        dist.barrier(group=group)
++        if self.rank != 0:
++            fd = libc.shm_open(shm_b, os.O_RDWR, 0o600)
++            assert fd >= 0, "shm_open child failed"
++        mm = mmap.mmap(fd, tot_host, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
++        libc.close(fd)
++        dist.barrier(group=group)
++        if self.rank == 0:
++            libc.shm_unlink(shm_b)
++            ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(mm)), 0, tot_host)
++        dist.barrier(group=group)
++
++        self._mm = mm
++        self._host_ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
++        if libcudart.cudaHostRegister(ctypes.c_void_p(self._host_ptr), tot_host, 3) != 0:
++            return
++        if (
++            libcudart.cudaHostGetDevicePointer(
++                ctypes.byref(self._host_dev_ptr), ctypes.c_void_p(self._host_ptr), 0
++            )
++            != 0
++        ):
++            return
++
++        self._seq_counters = torch.zeros(
++            _MAX_CTAS, dtype=torch.int32, device=self.device
++        )
++
++        self._my_in = self._my_ipc_base.value
++        self._my_out = self._my_in + self._ipc_in_bytes
++        self._my_fl = self._my_out + self._ipc_out_bytes
++        self._pe_in = self._peer_ipc_base.value
++        self._pe_out = self._pe_in + self._ipc_in_bytes
++        self._pe_fl = self._pe_out + self._ipc_out_bytes
++        self._h_buf = self._host_dev_ptr.value
++        self._h_fl = self._h_buf + self._host_buf_bytes
++
++        self.disabled = False
++        logger.info_once(
++            "Enabled NVLink+PHB hierarchical TP4 all-reduce (max_bytes=%d KiB).",
++            _MAX_BYTES // 1024,
++        )
++
++    def should_use(self, inp: torch.Tensor) -> bool:
++        if self.disabled:
++            return False
++        if not inp.is_cuda or not inp.is_contiguous():
++            return False
++        if inp.dtype not in (torch.bfloat16, torch.float16):
++            return False
++        numel = inp.numel()
++        if numel == 0 or (numel & 7) != 0:
++            return False
++        return numel * 2 <= self.max_bytes
++
++    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
++        out = torch.empty_like(inp)
++        numel = inp.numel()
++        n_vec = numel >> 3
++        if numel <= 4096:
++            gdim = 2
++        elif numel <= 24576:
++            gdim = 4
++        elif numel <= 131072:
++            gdim = 8
++        else:
++            gdim = 16
++
++        fn = self._fn_bf16 if inp.dtype == torch.bfloat16 else self._fn_fp16
++        stream = current_platform.current_stream(self.device).cuda_stream
++        a_inp = ctypes.c_void_p(inp.data_ptr())
++        a_out = ctypes.c_void_p(out.data_ptr())
++        a_mi = ctypes.c_void_p(self._my_in)
++        a_pi = ctypes.c_void_p(self._pe_in)
++        a_mo = ctypes.c_void_p(self._my_out)
++        a_po = ctypes.c_void_p(self._pe_out)
++        a_mf = ctypes.c_void_p(self._my_fl)
++        a_pf = ctypes.c_void_p(self._pe_fl)
++        a_hb = ctypes.c_void_p(self._h_buf)
++        a_hf = ctypes.c_void_p(self._h_fl)
++        a_sc = ctypes.c_void_p(self._seq_counters.data_ptr())  # type: ignore[union-attr]
++        a_nv = ctypes.c_int(n_vec)
++        a_ss = ctypes.c_int(_SLOT_STRIDE_VEC)
++        a_pid = ctypes.c_int(self.pair_id)
++        a_lid = ctypes.c_int(self.lane_id)
++        args_tup = (
++            a_inp,
++            a_out,
++            a_mi,
++            a_pi,
++            a_mo,
++            a_po,
++            a_mf,
++            a_pf,
++            a_hb,
++            a_hf,
++            a_sc,
++            a_nv,
++            a_ss,
++            a_pid,
++            a_lid,
++        )
++        params = (ctypes.c_void_p * 15)(*[ctypes.addressof(x) for x in args_tup])
++        res = self._libcuda.cuLaunchKernel(
++            fn, gdim, 1, 1, 512, 1, 1, 0, ctypes.c_void_p(stream), params, None
++        )
++        if res != 0:
++            raise RuntimeError(f"NvlinkPhbAllReduce cuLaunchKernel failed: {res}")
++        return out
++
++    def destroy(self) -> None:
++        if self._libcudart is not None:
++            if self._peer_ipc_base.value:
++                self._libcudart.cudaIpcCloseMemHandle(self._peer_ipc_base)
++                self._peer_ipc_base = ctypes.c_void_p()
++            if self._my_ipc_base.value:
++                self._libcudart.cudaFree(self._my_ipc_base)
++                self._my_ipc_base = ctypes.c_void_p()
++            if self._host_ptr:
++                self._libcudart.cudaHostUnregister(ctypes.c_void_p(self._host_ptr))
++                self._host_ptr = 0
++        if self._mm is not None:
++            self._mm.close()
++            self._mm = None
++        if self._libcuda is not None and self._mod.value:
++            self._libcuda.cuModuleUnload(self._mod)
++            self._mod = ctypes.c_void_p()
++        self.disabled = True
+diff --git a/vllm/model_executor/layers/fused_moe/activation.py b/vllm/model_executor/layers/fused_moe/activation.py
+index 9a9a68e..dfab539 100644
+--- a/vllm/model_executor/layers/fused_moe/activation.py
++++ b/vllm/model_executor/layers/fused_moe/activation.py
+@@ -10,6 +10,7 @@ import torch
+ import torch.nn.functional as F
+ 
+ from vllm.platforms import current_platform
++from vllm.triton_utils import tl, tldevice, triton
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.fused_moe.config import (
+@@ -135,6 +136,8 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
+         MoEActivation.GELU_NO_MUL,
+         MoEActivation.GELU_TANH_NO_MUL,
+         MoEActivation.RELU2_NO_MUL,
++        # MISTRAL (SM8x port): unfused experts (e.g. Marlin) apply it here.
++        MoEActivation.CLAMPED_RELU2_NO_MUL,
+     }
+ )
+ 
+@@ -316,6 +319,68 @@ def silu_and_mul_with_clamp(
+         torch.ops._C.silu_and_mul_with_clamp(output, input, clamp_limit, 1.0, 0.0)
+ 
+ 
++def _clamped_relu2_reference(input: torch.Tensor, limit: float) -> torch.Tensor:
++    """relu(bf16(limit * tanh(x / limit)))^2, rounded like Humming's epilogue."""
++    clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype).float()
++    return torch.relu(clamped).square().to(input.dtype)
++
++
++@triton.jit
++def _clamped_relu2_no_mul_kernel(
++    x_ptr,
++    out_ptr,
++    num_cols,
++    x_row_stride,
++    out_row_stride,
++    limit,
++    inv_limit,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    mask = cols < num_cols
++    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
++    clamped = limit * tldevice.tanh(x.to(tl.float32) * inv_limit)
++    # Round to the activation dtype before squaring, as Humming does.
++    clamped = clamped.to(x_ptr.dtype.element_ty).to(tl.float32)
++    relu = tl.maximum(clamped, 0.0)
++    tl.store(
++        out_ptr + row * out_row_stride + cols,
++        (relu * relu).to(out_ptr.dtype.element_ty),
++        mask=mask,
++    )
++
++
++def _get_clamped_relu2_kernel():
++    return _clamped_relu2_no_mul_kernel
++
++
++def clamped_relu2_no_mul(
++    output: torch.Tensor, input: torch.Tensor, limit: float
++) -> torch.Tensor:
++    """Tanh soft-clamped ReLU^2 of Mistral Large 5 routed experts (no gate)."""
++    assert input.shape == output.shape and input.dim() == 2
++    if input.numel() == 0:
++        return output
++    if not (input.is_cuda and input.stride(-1) == 1 and output.stride(-1) == 1):
++        output.copy_(_clamped_relu2_reference(input, limit))
++        return output
++    rows, cols = input.shape
++    block = 1024
++    _get_clamped_relu2_kernel()[(rows, triton.cdiv(cols, block))](
++        input,
++        output,
++        cols,
++        input.stride(0),
++        output.stride(0),
++        limit,
++        1.0 / limit,
++        BLOCK=block,
++        num_warps=4,
++    )
++    return output
++
++
+ def apply_moe_activation(
+     activation: MoEActivation,
+     output: torch.Tensor,
+@@ -411,6 +476,12 @@ def apply_moe_activation(
+         else:
+             F.relu(input, inplace=True)
+             torch.square(input, out=output)
++    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
++        limit = config.activation_clamped_relu2_limit
++        assert limit is not None, (
++            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
++        )
++        clamped_relu2_no_mul(output, input, float(limit))
+     else:
+         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
+ 
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a..84d4bae 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -149,6 +149,11 @@ class LogitsProcessor(PluggableLayer):
+                 lm_head, hidden_states, bias=embedding_bias
+             )
+ 
++        if getattr(lm_head.quant_method, "is_quantized_head", False):
++            return lm_head.quant_method.apply(
++                lm_head, hidden_states, bias=embedding_bias
++            ).to(self.head_dtype)
++
+         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
+         # rather than UnquantizedEmbeddingMethod, so accept both: either way the
+         # weight is plain and `lm_head.weight` can be cast directly.
+diff --git a/vllm/model_executor/layers/quantization/__init__.py b/vllm/model_executor/layers/quantization/__init__.py
+index 058e8a3..9886bc5 100644
+--- a/vllm/model_executor/layers/quantization/__init__.py
++++ b/vllm/model_executor/layers/quantization/__init__.py
+@@ -40,6 +40,7 @@ QuantizationMethods = Literal[
+     "inkling2",
+     "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+     "mistral_bf16_mxfp4_mxfp8_routed_experts",
++    "mistral_w8a16_mxfp4_routed_experts",
+     "online",
+     # Below are online quant shorthand names (see vllm.config.quantization).
+     # Listed here as strings to avoid a circular import; kept in sync with
+@@ -141,8 +142,10 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+     from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+         ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
++        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
+         MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+         MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
++        MistralW8A16Mxfp4RoutedExpertsConfig,
+     )
+ 
+     from .auto_awq import AutoAWQConfig
+@@ -199,6 +202,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION: (
+             MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+         ),
++        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION: (
++            MistralW8A16Mxfp4RoutedExpertsConfig
++        ),
+         "humming": HummingConfig,
+         "online": OnlineQuantizationConfig,
+         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
+index 28d6f13..ff7bafa 100644
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -55,6 +55,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     get_and_maybe_dequant_weights,
+     get_fp8_min_max,
+ )
++from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++    use_sm8x_bf16_indexer,
++)
+ from vllm.model_executor.utils import storage_view
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+@@ -643,6 +646,37 @@ def sparse_attn_indexer(
+     logits_dtype: torch.dtype = torch.float32,
+     dcp_direct_topk_max_rows: int = 0,
+ ) -> torch.Tensor:
++    # MISTRAL (SM8x port): CUDA GPUs without DeepGEMM run the BF16 indexer.
++    if use_sm8x_bf16_indexer():
++        from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++            sm8x_bf16_sparse_attn_indexer,
++        )
++
++        assert q_scale is None and not use_fp4_cache, (
++            "The SM8x indexer has no FP4 cache"
++        )
++        assert dcp_world_size == 1 and not use_pcp, (
++            "The SM8x indexer supports no context parallelism"
++        )
++        assert candidate_blocks is None, (
++            "The SM8x indexer supports no candidate selection"
++        )
++        return sm8x_bf16_sparse_attn_indexer(
++            hidden_states,
++            _resolve_layer_name(k_cache_prefix),
++            kv_cache,
++            q_quant,
++            k,
++            weights,
++            topk_tokens,
++            max_model_len,
++            total_seq_lens,
++            topk_indices_buffer,
++            skip_k_cache_insert,
++            skip_topk_buffer_clear,
++            topk_backend,
++        )
++
+     # careful! this will be None in dummy run
+     forward_context = get_forward_context()
+     attn_metadata = forward_context.attn_metadata
+@@ -1459,13 +1493,35 @@ class SparseAttnIndexer(CustomOp):
+             )
+             if workspace is not None:
+                 self.dcp_direct_topk_max_rows = max_rows
+-        if current_platform.is_cuda() and not has_deep_gemm():
++        sm8x = use_sm8x_bf16_indexer()
++        if current_platform.is_cuda() and not has_deep_gemm() and not sm8x:
+             raise RuntimeError(
+                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
+                 "the current vLLM environment."
+             )
+ 
+-        if vllm_config.kernel_config.enable_jit_warmup:
++        # MISTRAL (SM8x port): the BF16 indexer neither packs FP8 queries nor
++        # has Triton FP8 E4M3 below SM89; nothing to warm up here.
++        if (
++            vllm_config.kernel_config.enable_jit_warmup
++            and sm8x
++            and topk_indices_buffer.device.type == "cuda"
++        ):
++            from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++                use_sm8x_int8_indexer,
++                warmup_sm8x_indexer_kernels,
++            )
++
++            idx_heads = getattr(
++                vllm_config.model_config.hf_text_config, "index_n_heads", 4
++            )
++            warmup_sm8x_indexer_kernels(
++                idx_heads,
++                head_dim,
++                use_sm8x_int8_indexer(vllm_config),
++                topk_indices_buffer.device.index or 0,
++            )
++        elif vllm_config.kernel_config.enable_jit_warmup and not sm8x:
+             from vllm.v1.attention.ops.common import (
+                 _PACK_SEQ_TRITON_KERNEL,
+                 _UNPACK_SEQ_TRITON_KERNEL,
+diff --git a/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py b/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py
+new file mode 100644
+index 0000000..4b3782f
+--- /dev/null
++++ b/vllm/model_executor/layers/sparse_attn_indexer_sm8x.py
+@@ -0,0 +1,872 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""BF16 DSA indexer for CUDA GPUs without DeepGEMM (SM8x: Ampere, Ada).
++
++The stock `sparse_attn_indexer` op scores keys with DeepGEMM's FP8/FP4
++MQA-logits kernels, which exist only for SM90+. This module is the op's
++BF16 subset for the other CUDA GPUs, built from Triton kernels and vLLM's
++generic top-k kernels (`top_k_per_row_prefill`, `persistent_topk`):
++
++* the BF16 index keys are written to the paged index K cache at the
++  layer's slot mapping;
++* prefill tokens are scored chunk by chunk over keys gathered from the cache
++  (one dense logits kernel over the chunk's gathered keys, masked to each
++  token's `[ks, ke)` causal range), then `top_k_per_row_prefill` keeps the
++  best `topk` positions relative to the request start;
++* decode tokens are scored one row each straight from the cache pages (a
++  paged logits kernel), then the decode top-k backend selects per row.
++
++The score of key `s` for token `t` is the DSA lightning-indexer score
++`sum_h w[t, h] * relu(q[t, h] . k[s])`, accumulated in FP32. The output is
++the same as the stock op's: request-relative key positions in
++`topk_indices_buffer`, -1 filled.
++
++No decode or prefill context parallelism, no candidate selection (DeepSeek
++V4.1) and no FP8/FP4 caches.
++"""
++
++import functools
++
++import torch
++
++import vllm.envs as envs
++from vllm.config import get_current_vllm_config_or_none
++from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, tldevice, triton
++from vllm.utils.math_utils import cdiv, round_up
++
++logger = init_logger(__name__)
++
++# Dense prefill logits tile: BLOCK_M query tokens x BLOCK_N keys.
++_PREFILL_BLOCK_M = 64
++_PREFILL_BLOCK_N = 64
++# Paged decode logits: keys per step; the heads are padded to the smallest
++# tl.dot M dimension.
++_DECODE_BLOCK_N = 64
++_DOT_MIN_M = 16
++# Keys copied per program by the prefill gather.
++_GATHER_BLOCK_T = 64
++# Decode programs per SM to aim for when splitting a row over programs.
++_DECODE_PROGRAMS_PER_SM = 4
++
++
++@functools.cache
++def use_sm8x_bf16_indexer() -> bool:
++    """Whether the DSA indexer runs this module's BF16 path: CUDA GPUs that
++    DeepGEMM does not support (its MQA-logits kernels are SM90+)."""
++    return current_platform.is_cuda() and not current_platform.support_deep_gemm()
++
++
++def use_sm8x_int8_indexer(vllm_config=None) -> bool:
++    """Whether the SM8x indexer uses the packed 132-byte INT8 K cache
++    (`[K int8 (128) | 1 fp32 scale]`) instead of 256-byte BF16."""
++    if not use_sm8x_bf16_indexer():
++        return False
++    cfg = vllm_config if vllm_config is not None else get_current_vllm_config_or_none()
++    return cfg is not None and cfg.cache_config.cache_dtype == "fp8_ds_mla"
++
++
++
++@triton.jit
++def _bf16_index_k_cache_write_kernel(
++    k_ptr,
++    k_stride,
++    slot_mapping_ptr,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    D: tl.constexpr,
++):
++    token = tl.program_id(0)
++    slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
++    if slot >= 0:
++        d = tl.arange(0, D)
++        x = tl.load(k_ptr + token.to(tl.int64) * k_stride + d)
++        page = slot // page_size
++        entry = slot % page_size
++        dst = cache_ptr + page * cache_block_stride + entry * cache_entry_stride + d
++        tl.store(dst, x)
++
++
++def bf16_index_k_cache_write(
++    k: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor
++) -> None:
++    """Write BF16 keys `k[t]` at `slot_mapping[t]` (negative: skipped) of the
++    paged `[num_pages, page_size, head_dim]` cache."""
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return
++    assert k.dim() == 2 and k.stride(-1) == 1 and k.shape[0] >= num_tokens
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.shape[2] == k.shape[1] and kv_cache.dtype == k.dtype
++    _bf16_index_k_cache_write_kernel[(num_tokens,)](
++        k,
++        k.stride(0),
++        slot_mapping,
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        D=k.shape[1],
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _bf16_index_k_gather_kernel(
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    cu_seq_lens_ptr,
++    out_ptr,
++    D: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++):
++    req = tl.program_id(0)
++    block = tl.program_id(1)
++    start = tl.load(cu_seq_lens_ptr + req)
++    end = tl.load(cu_seq_lens_ptr + req + 1)
++    pos = block * BLOCK_T + tl.arange(0, BLOCK_T)
++    mask = pos < end - start
++    page = tl.load(
++        block_table_ptr + req.to(tl.int64) * block_table_stride + pos // page_size,
++        mask=mask,
++        other=0,
++    ).to(tl.int64)
++    entry = (pos % page_size).to(tl.int64)
++    d = tl.arange(0, D)
++    src = (
++        cache_ptr
++        + page[:, None] * cache_block_stride
++        + entry[:, None] * cache_entry_stride
++        + d[None, :]
++    )
++    x = tl.load(src, mask=mask[:, None], other=0.0)
++    dst = out_ptr + (start + pos).to(tl.int64)[:, None] * D + d[None, :]
++    tl.store(dst, x, mask=mask[:, None])
++
++
++def bf16_index_k_gather(
++    kv_cache: torch.Tensor,
++    out: torch.Tensor,
++    block_table: torch.Tensor,
++    cu_seq_lens: torch.Tensor,
++    num_reqs: int,
++    max_seq_len: int,
++) -> None:
++    """Gather request `r`'s keys `[0, cu_seq_lens[r+1] - cu_seq_lens[r])` from
++    the paged cache into `out[cu_seq_lens[r]:cu_seq_lens[r+1]]`."""
++    if num_reqs == 0 or max_seq_len <= 0:
++        return
++    assert out.dim() == 2 and out.is_contiguous()
++    assert block_table.stride(-1) == 1
++    grid = (num_reqs, cdiv(max_seq_len, _GATHER_BLOCK_T))
++    _bf16_index_k_gather_kernel[grid](
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        cu_seq_lens,
++        out,
++        D=out.shape[1],
++        BLOCK_T=_GATHER_BLOCK_T,
++        num_warps=4,
++    )
++
++
++@triton.jit
++def _bf16_mqa_logits_kernel(
++    q_ptr,
++    q_stride_t,
++    q_stride_h,
++    w_ptr,
++    w_stride_t,
++    k_ptr,
++    ks_ptr,
++    ke_ptr,
++    out_ptr,
++    out_stride,
++    num_rows,
++    num_keys,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    row_mask = rows < num_rows
++    ks = tl.load(ks_ptr + rows, mask=row_mask, other=2147483647)
++    ke = tl.load(ke_ptr + rows, mask=row_mask, other=0)
++    n0 = pid_n * BLOCK_N
++    # Skip tiles outside every row's key range: the top-k reads [ks, ke) only.
++    if (n0 < tl.max(ke, axis=0)) & (n0 + BLOCK_N > tl.min(ks, axis=0)):
++        cols = n0 + tl.arange(0, BLOCK_N)
++        col_mask = cols < num_keys
++        d = tl.arange(0, D)
++        rows64 = rows.to(tl.int64)
++        k_t = tl.load(
++            k_ptr + cols.to(tl.int64)[None, :] * D + d[:, None],
++            mask=col_mask[None, :],
++            other=0.0,
++        )
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        for h in tl.static_range(H):
++            q = tl.load(
++                q_ptr + rows64[:, None] * q_stride_t + h * q_stride_h + d[None, :],
++                mask=row_mask[:, None],
++                other=0.0,
++            )
++            s = tl.dot(q, k_t)
++            w = tl.load(
++                w_ptr + rows64 * w_stride_t + h, mask=row_mask, other=0.0
++            ).to(tl.float32)
++            acc += tl.maximum(s, 0.0) * w[:, None]
++        valid = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
++        acc = tl.where(valid, acc, float("-inf"))
++        tl.store(
++            out_ptr + rows64[:, None] * out_stride + cols[None, :],
++            acc,
++            mask=row_mask[:, None] & col_mask[None, :],
++        )
++
++
++def bf16_mqa_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    k: torch.Tensor,
++    ks: torch.Tensor,
++    ke: torch.Tensor,
++) -> torch.Tensor:
++    """FP32 logits `[rows, num_keys]` of `rows` tokens over gathered keys:
++    column `n` of row `m` is the score of key `n` when `ks[m] <= n < ke[m]`,
++    -inf elsewhere (tiles outside every row's range are left unwritten)."""
++    num_rows, num_heads, head_dim = q.shape
++    num_keys = k.shape[0]
++    assert q.stride(-1) == 1 and k.is_contiguous() and k.shape[1] == head_dim
++    logits = torch.empty((num_rows, num_keys), dtype=torch.float32, device=q.device)
++    if num_rows == 0 or num_keys == 0:
++        return logits
++    grid = (cdiv(num_rows, _PREFILL_BLOCK_M), cdiv(num_keys, _PREFILL_BLOCK_N))
++    _bf16_mqa_logits_kernel[grid](
++        q,
++        q.stride(0),
++        q.stride(1),
++        weights,
++        weights.stride(0),
++        k,
++        ks,
++        ke,
++        logits,
++        logits.stride(0),
++        num_rows,
++        num_keys,
++        H=num_heads,
++        D=head_dim,
++        BLOCK_M=_PREFILL_BLOCK_M,
++        BLOCK_N=_PREFILL_BLOCK_N,
++        num_warps=4,
++        num_stages=2,
++    )
++    return logits
++
++
++@triton.jit
++def _bf16_paged_mqa_logits_kernel(
++    q_ptr,
++    q_stride_t,
++    q_stride_h,
++    w_ptr,
++    w_stride_t,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    row_ends_ptr,
++    out_ptr,
++    out_stride,
++    H: tl.constexpr,
++    HP: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    NUM_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    row64 = row.to(tl.int64)
++    row_end = tl.load(row_ends_ptr + row)
++    h = tl.arange(0, HP)
++    d = tl.arange(0, D)
++    head_mask = h < H
++    q = tl.load(
++        q_ptr + row64 * q_stride_t + h[:, None] * q_stride_h + d[None, :],
++        mask=head_mask[:, None],
++        other=0.0,
++    )
++    w = tl.load(w_ptr + row64 * w_stride_t + h, mask=head_mask, other=0.0).to(
++        tl.float32
++    )
++    for n0 in range(split * BLOCK_N, row_end, NUM_SPLITS * BLOCK_N):
++        pos = n0 + tl.arange(0, BLOCK_N)
++        pos_mask = pos < row_end
++        page = tl.load(
++            block_table_ptr + row64 * block_table_stride + pos // page_size,
++            mask=pos_mask,
++            other=0,
++        ).to(tl.int64)
++        entry = (pos % page_size).to(tl.int64)
++        k_t = tl.load(
++            cache_ptr
++            + page[None, :] * cache_block_stride
++            + entry[None, :] * cache_entry_stride
++            + d[:, None],
++            mask=pos_mask[None, :],
++            other=0.0,
++        )
++        s = tl.dot(q, k_t)
++        logit = tl.sum(tl.maximum(s, 0.0) * w[:, None], axis=0)
++        tl.store(out_ptr + row64 * out_stride + pos, logit, mask=pos_mask)
++
++
++def bf16_paged_mqa_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    kv_cache: torch.Tensor,
++    block_table: torch.Tensor,
++    row_ends: torch.Tensor,
++    width: int,
++    num_sms: int,
++) -> torch.Tensor:
++    """FP32 logits `[rows, width]` of decode rows straight from the cache
++    pages: column `n < row_ends[r]` of row `r` is the score of the request's
++    key `n` (pages `block_table[r]`); later columns are left unwritten."""
++    num_rows, num_heads, head_dim = q.shape
++    assert q.stride(-1) == 1 and block_table.stride(-1) == 1
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.shape[2] == head_dim and num_heads <= _DOT_MIN_M
++    logits = torch.empty((num_rows, width), dtype=torch.float32, device=q.device)
++    if num_rows == 0:
++        return logits
++    # Static per (rows, width), so CUDA graphs capture one launch shape.
++    num_splits = max(
++        1,
++        min(
++            cdiv(width, _DECODE_BLOCK_N),
++            cdiv(_DECODE_PROGRAMS_PER_SM * num_sms, num_rows),
++        ),
++    )
++    _bf16_paged_mqa_logits_kernel[(num_rows, num_splits)](
++        q,
++        q.stride(0),
++        q.stride(1),
++        weights,
++        weights.stride(0),
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        row_ends,
++        logits,
++        logits.stride(0),
++        H=num_heads,
++        HP=_DOT_MIN_M,
++        D=head_dim,
++        BLOCK_N=_DECODE_BLOCK_N,
++        NUM_SPLITS=num_splits,
++        num_warps=4,
++    )
++    return logits
++
++
++
++
++@triton.jit
++def _int8_index_k_cache_write_kernel(
++    k_ptr,
++    k_stride,
++    slot_mapping_ptr,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    D: tl.constexpr,
++):
++    token = tl.program_id(0)
++    slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
++    if slot >= 0:
++        d = tl.arange(0, D)
++        x = tl.load(k_ptr + token.to(tl.int64) * k_stride + d).to(tl.float32)
++        amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
++        scale = amax / 127.0
++        q = tl.clamp(tldevice.rint(x / scale), -127.0, 127.0).to(tl.int8)
++        page = slot // page_size
++        entry = slot % page_size
++        dst = cache_ptr + page * cache_block_stride + entry * cache_entry_stride
++        tl.store(dst + d, q.to(tl.uint8, bitcast=True))
++        tl.store((dst + D).to(tl.pointer_type(tl.float32)), scale)
++
++
++def int8_index_k_cache_write(
++    k: torch.Tensor, kv_cache: torch.Tensor, slot_mapping: torch.Tensor
++) -> None:
++    """Write INT8 keys `k[t]` + fp32 scale into 132-byte paged cache rows."""
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return
++    d = k.shape[1]
++    assert k.dim() == 2 and k.stride(-1) == 1 and k.shape[0] >= num_tokens
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.dtype == torch.uint8 and kv_cache.shape[2] == d + (d // 128) * 4
++    _int8_index_k_cache_write_kernel[(num_tokens,)](
++        k,
++        k.stride(0),
++        slot_mapping,
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        D=d,
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _int8_index_k_gather_kernel(
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    cu_seq_lens_ptr,
++    out_ptr,
++    D: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++):
++    req = tl.program_id(0)
++    t0 = tl.program_id(1) * BLOCK_T
++    start = tl.load(cu_seq_lens_ptr + req)
++    end = tl.load(cu_seq_lens_ptr + req + 1)
++    seq_len = end - start
++    pos = t0 + tl.arange(0, BLOCK_T)
++    mask = pos < seq_len
++    page = tl.load(
++        block_table_ptr + req.to(tl.int64) * block_table_stride + pos // page_size,
++        mask=mask,
++        other=0,
++    ).to(tl.int64)
++    entry = (pos % page_size).to(tl.int64)
++    d = tl.arange(0, D)
++    row = cache_ptr + page * cache_block_stride + entry * cache_entry_stride
++    q_u8 = tl.load(row[:, None] + d[None, :], mask=mask[:, None], other=0)
++    scale = tl.load(
++        (row + D).to(tl.pointer_type(tl.float32)), mask=mask, other=0.0
++    )
++    x = (q_u8.to(tl.int8, bitcast=True).to(tl.float32) * scale[:, None]).to(
++        tl.bfloat16
++    )
++    dst = out_ptr + (start + pos).to(tl.int64)[:, None] * D + d[None, :]
++    tl.store(dst, x, mask=mask[:, None])
++
++
++def int8_index_k_gather(
++    kv_cache: torch.Tensor,
++    out: torch.Tensor,
++    block_table: torch.Tensor,
++    cu_seq_lens: torch.Tensor,
++    num_reqs: int,
++    max_seq_len: int,
++) -> None:
++    if num_reqs == 0 or max_seq_len <= 0:
++        return
++    assert out.dim() == 2 and out.is_contiguous()
++    assert block_table.stride(-1) == 1
++    grid = (num_reqs, cdiv(max_seq_len, _GATHER_BLOCK_T))
++    _int8_index_k_gather_kernel[grid](
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        cu_seq_lens,
++        out,
++        D=out.shape[1],
++        BLOCK_T=_GATHER_BLOCK_T,
++        num_warps=4,
++    )
++
++
++@triton.jit
++def _int8_paged_mqa_logits_kernel(
++    q_ptr,
++    q_stride_t,
++    q_stride_h,
++    w_ptr,
++    w_stride_t,
++    cache_ptr,
++    cache_block_stride,
++    cache_entry_stride,
++    page_size,
++    block_table_ptr,
++    block_table_stride,
++    row_ends_ptr,
++    out_ptr,
++    out_stride,
++    H: tl.constexpr,
++    HP: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    NUM_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    row64 = row.to(tl.int64)
++    row_end = tl.load(row_ends_ptr + row)
++    h = tl.arange(0, HP)
++    d = tl.arange(0, D)
++    head_mask = h < H
++    q = tl.load(
++        q_ptr + row64 * q_stride_t + h[:, None] * q_stride_h + d[None, :],
++        mask=head_mask[:, None],
++        other=0.0,
++    )
++    w = tl.load(w_ptr + row64 * w_stride_t + h, mask=head_mask, other=0.0).to(
++        tl.float32
++    )
++    for n0 in range(split * BLOCK_N, row_end, NUM_SPLITS * BLOCK_N):
++        pos = n0 + tl.arange(0, BLOCK_N)
++        pos_mask = pos < row_end
++        page = tl.load(
++            block_table_ptr + row64 * block_table_stride + pos // page_size,
++            mask=pos_mask,
++            other=0,
++        ).to(tl.int64)
++        entry = (pos % page_size).to(tl.int64)
++        row_ptr = cache_ptr + page * cache_block_stride + entry * cache_entry_stride
++        k_u8 = tl.load(
++            row_ptr[None, :] + d[:, None],
++            mask=pos_mask[None, :],
++            other=0,
++        )
++        k_scale = tl.load(
++            (row_ptr + D).to(tl.pointer_type(tl.float32)),
++            mask=pos_mask,
++            other=0.0,
++        )
++        k_t = k_u8.to(tl.int8, bitcast=True).to(q.dtype)
++        s = tl.dot(q, k_t) * k_scale[None, :]
++        logit = tl.sum(tl.maximum(s, 0.0) * w[:, None], axis=0)
++        tl.store(out_ptr + row64 * out_stride + pos, logit, mask=pos_mask)
++
++
++def int8_paged_mqa_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    kv_cache: torch.Tensor,
++    block_table: torch.Tensor,
++    row_ends: torch.Tensor,
++    width: int,
++    num_sms: int,
++) -> torch.Tensor:
++    num_rows, num_heads, head_dim = q.shape
++    assert q.stride(-1) == 1 and block_table.stride(-1) == 1
++    assert kv_cache.dim() == 3 and kv_cache.stride(-1) == 1
++    assert kv_cache.dtype == torch.uint8 and kv_cache.shape[2] == head_dim + 4
++    assert num_heads <= _DOT_MIN_M
++    logits = torch.empty((num_rows, width), dtype=torch.float32, device=q.device)
++    if num_rows == 0:
++        return logits
++    num_splits = max(
++        1,
++        min(
++            cdiv(width, _DECODE_BLOCK_N),
++            cdiv(_DECODE_PROGRAMS_PER_SM * num_sms, num_rows),
++        ),
++    )
++    _int8_paged_mqa_logits_kernel[(num_rows, num_splits)](
++        q,
++        q.stride(0),
++        q.stride(1),
++        weights,
++        weights.stride(0),
++        kv_cache,
++        kv_cache.stride(0),
++        kv_cache.stride(1),
++        kv_cache.shape[1],
++        block_table,
++        block_table.stride(0),
++        row_ends,
++        logits,
++        logits.stride(0),
++        H=num_heads,
++        HP=_DOT_MIN_M,
++        D=head_dim,
++        BLOCK_N=_DECODE_BLOCK_N,
++        NUM_SPLITS=num_splits,
++        num_warps=4,
++    )
++    return logits
++
++
++@functools.cache
++def _num_sms(device: torch.device) -> int:
++    from vllm.utils.platform_utils import num_compute_units
++
++    return num_compute_units(device.index or 0)
++
++
++def _reserve_profile_memory(
++    device: torch.device,
++    head_dim: int,
++    max_model_len: int,
++    total_seq_lens: int,
++) -> None:
++    """Allocate the op's peak transient memory once for the memory profile:
++    the key-gather workspace, the top-k workspace, and the larger of a
++    prefill chunk's FP32 logits and a decode step's."""
++    from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
++    from vllm.v1.worker.workspace import current_workspace_manager
++
++    current_workspace_manager().get_simultaneous(
++        ((total_seq_lens, head_dim), torch.bfloat16),
++        ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
++    )
++    max_decode_tokens = 0
++    if (cfg := get_current_vllm_config_or_none()) is not None:
++        max_decode_tokens = min(
++            cfg.scheduler_config.max_num_seqs,
++            cfg.scheduler_config.max_num_batched_tokens,
++        ) * (1 + cfg.num_speculative_tokens)
++    logits_bytes = max(
++        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
++        max_decode_tokens * round_up(max_model_len, 64) * torch.float32.itemsize,
++    )
++    _ = torch.empty(logits_bytes, dtype=torch.uint8, device=device)
++
++
++def _prefill_topk(
++    metadata,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    topk_indices_buffer: torch.Tensor,
++    topk_backend: str,
++) -> None:
++    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
++    from vllm.v1.attention.backends.mla.indexer import dense_logits_rows
++    from vllm.v1.worker.workspace import current_workspace_manager
++
++    prefill = metadata.prefill
++    assert prefill.shardq_gather_indices is None, (
++        "The SM8x BF16 indexer supports no ShardQ prefill"
++    )
++    head_dim = q.shape[-1]
++    max_keys = max(c.max_local_total_seq_lens for c in prefill.chunks)
++    (k_all,) = current_workspace_manager().get_simultaneous(
++        ((max_keys, head_dim), torch.bfloat16)
++    )
++    topk = get_indexer_topk(topk_backend)
++    for chunk in prefill.chunks:
++        assert chunk.pcp_deinterleave_idx is None
++        num_keys = chunk.local_total_seq_lens
++        k = k_all[:num_keys]
++        if not chunk.skip_kv_gather and num_keys > 0:
++            assert chunk.local_cu_seq_lens is not None
++            gather_fn = (
++                int8_index_k_gather
++                if kv_cache.dtype == torch.uint8
++                else bf16_index_k_gather
++            )
++            gather_fn(
++                kv_cache,
++                k,
++                chunk.block_table,
++                chunk.local_cu_seq_lens,
++                chunk.num_reqs,
++                chunk.max_seqlen_k,
++            )
++        row_start, row_end = chunk.token_start, chunk.token_end
++        chunk_topk = topk_indices_buffer[row_start:row_end, :topk_tokens]
++        if num_keys == 0 or row_end == row_start:
++            chunk_topk.fill_(-1)
++            continue
++        # Uncompressed logits: each row is num_keys wide.
++        step = dense_logits_rows(num_keys)
++        for sub in range(0, row_end - row_start, step):
++            rows = slice(sub, min(sub + step, row_end - row_start))
++            tokens = slice(row_start + rows.start, row_start + rows.stop)
++            row_ks = chunk.cu_seqlen_ks[rows]
++            row_ke = chunk.cu_seqlen_ke[rows]
++            logits = bf16_mqa_logits(q[tokens], weights[tokens], k, row_ks, row_ke)
++            # Indices relative to each row's start: request-relative positions.
++            topk.forward_prefill(logits, row_ks, row_ke, chunk_topk[rows], topk_tokens)
++            del logits
++
++
++def _decode_topk(
++    metadata,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    max_model_len: int,
++    topk_indices_buffer: torch.Tensor,
++    topk_backend: str,
++) -> None:
++    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
++
++    decode = metadata.decode
++    rows = metadata.num_decode_tokens
++    assert decode.global_seq_lens is None, "SM8x BF16 indexer: no DCP"
++    assert not decode.requires_padding, (
++        "SM8x BF16 indexer: decode rows must be flattened (one row per token)"
++    )
++    # One row per decode token: its own causal length and block table row
++    # (flattened MTP decode), or one token per request (plain decode).
++    row_ends = decode.seq_lens.reshape(-1)
++    assert row_ends.numel() == rows, (
++        f"SM8x BF16 indexer expects one decode row per token, got "
++        f"seq_lens {tuple(decode.seq_lens.shape)} for {rows} tokens"
++    )
++    assert row_ends.dtype == torch.int32
++    block_table = decode.block_table[:rows]
++    # Capture runs with max_seq_len == max_model_len: graphs see full rows.
++    width = min(round_up(max_model_len, 4), round_up(max(metadata.max_seq_len, 1), 64))
++    paged_fn = (
++        int8_paged_mqa_logits
++        if kv_cache.dtype == torch.uint8
++        else bf16_paged_mqa_logits
++    )
++    logits = paged_fn(
++        q[:rows],
++        weights[:rows],
++        kv_cache,
++        block_table,
++        row_ends,
++        width,
++        _num_sms(q.device),
++    )
++    get_indexer_topk(topk_backend)(
++        logits,
++        row_ends,
++        1,
++        topk_indices_buffer[:rows, :topk_tokens],
++        topk_tokens,
++        metadata.max_seq_len,
++    )
++
++
++def sm8x_bf16_sparse_attn_indexer(
++    hidden_states: torch.Tensor,
++    k_cache_prefix: str,
++    kv_cache: torch.Tensor,
++    q: torch.Tensor,
++    k: torch.Tensor | None,
++    weights: torch.Tensor,
++    topk_tokens: int,
++    max_model_len: int,
++    total_seq_lens: int,
++    topk_indices_buffer: torch.Tensor,
++    skip_k_cache_insert: bool,
++    skip_topk_buffer_clear: bool,
++    topk_backend: str,
++) -> torch.Tensor:
++    """The SM8x BF16 body of the `sparse_attn_indexer` op (see module doc).
++
++    q: `[tokens, heads, head_dim]` BF16 queries; k: `[tokens, head_dim]` BF16
++    keys to insert; weights: `[tokens, heads]` head weights (scale folded in).
++    """
++    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
++
++    assert q.dtype == torch.bfloat16 and q.dim() == 3, (
++        "The SM8x indexer takes BF16 queries [tokens, heads, head_dim]; FP8/FP4 "
++        "indexers need DeepGEMM (SM90+)"
++    )
++    head_dim = q.shape[-1]
++    attn_metadata = get_forward_context().attn_metadata
++    if not isinstance(attn_metadata, dict):
++        # Profiling run: reserve the transient memory of a real step.
++        _reserve_profile_memory(q.device, head_dim, max_model_len, total_seq_lens)
++        return topk_indices_buffer
++    metadata = attn_metadata[k_cache_prefix]
++    assert isinstance(metadata, DeepseekV32IndexerMetadata)
++    assert kv_cache.dtype in (torch.bfloat16, torch.uint8), (
++        f"SM8x indexer needs BF16 or INT8 uint8 K cache, got {kv_cache.dtype}"
++    )
++
++    slot_mapping = metadata.slot_mapping
++    num_tokens = slot_mapping.shape[0]
++    if not skip_k_cache_insert:
++        assert k is not None
++        write_fn = (
++            int8_index_k_cache_write
++            if kv_cache.dtype == torch.uint8
++            else bf16_index_k_cache_write
++        )
++        write_fn(k[:num_tokens], kv_cache, slot_mapping)
++
++    if not skip_topk_buffer_clear:
++        topk_indices_buffer[: hidden_states.shape[0]] = -1
++    if metadata.prefill is not None and metadata.prefill.chunks:
++        _prefill_topk(
++            metadata,
++            kv_cache,
++            q,
++            weights,
++            topk_tokens,
++            topk_indices_buffer,
++            topk_backend,
++        )
++    if metadata.num_decodes > 0 and metadata.num_decode_tokens > 0:
++        assert metadata.decode is not None
++        _decode_topk(
++            metadata,
++            kv_cache,
++            q,
++            weights,
++            topk_tokens,
++            max_model_len,
++            topk_indices_buffer,
++            topk_backend,
++        )
++    return topk_indices_buffer
++
++
++@functools.cache
++def warmup_sm8x_indexer_kernels(
++    num_heads: int, head_dim: int, use_int8: bool, device_index: int
++) -> None:
++    """Pre-compile SM8x prefill & paged-decode indexer Triton kernels."""
++    dev = torch.device(f"cuda:{device_index}")
++    q = torch.zeros((4, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
++    w = torch.ones((4, num_heads), dtype=torch.float32, device=dev)
++    k = torch.zeros((64, head_dim), dtype=torch.bfloat16, device=dev)
++    ks = torch.zeros((4,), dtype=torch.int32, device=dev)
++    ke = torch.full((4,), 64, dtype=torch.int32, device=dev)
++    _ = bf16_mqa_logits(q, w, k, ks, ke)
++    bt = torch.zeros((4, 2), dtype=torch.int32, device=dev)
++    row_ends = torch.full((4,), 64, dtype=torch.int32, device=dev)
++    num_sms = _num_sms(dev)
++    if use_int8:
++        cache = torch.zeros((2, 64, head_dim + 4), dtype=torch.uint8, device=dev)
++        _ = int8_paged_mqa_logits(q, w, cache, bt, row_ends, 64, num_sms)
++        _ = int8_paged_mqa_logits(q, w, cache, bt, row_ends, 4096, num_sms)
++    else:
++        cache = torch.zeros((2, 64, head_dim), dtype=torch.bfloat16, device=dev)
++        _ = bf16_paged_mqa_logits(q, w, cache, bt, row_ends, 64, num_sms)
++        _ = bf16_paged_mqa_logits(q, w, cache, bt, row_ends, 4096, num_sms)
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index d0a841c..b4e7046 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -2123,7 +2123,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+             # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
+             # halve KV-cache footprint with matching accuracy; pass
+             # --kv-cache-dtype to override.
+-            if cache_config.cache_dtype == "auto":
++            # MISTRAL (SM8x port): the FP8 sparse MQA kernels need Triton's
++            # FP8 E4M3 (SM89+); older GPUs keep the BF16 cache.
++            if cache_config.cache_dtype == "auto" and (
++                not current_platform.is_cuda()
++                or current_platform.has_device_capability(89)
++            ):
+                 cache_config.cache_dtype = "fp8_ds_mla"
+                 logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+             if not cache_config.user_specified_block_size:
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+index 8b1ac66..97c8f31 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
+ from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+     ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
++    ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
+     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+ )
+ from vllm.transformers_utils.runai_utils import list_safetensors
+@@ -56,7 +57,7 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
+     quant_config = vllm_config.quant_config
+     if (
+         isinstance(quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig)
+-        or model_config.quantization == ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
++        or model_config.quantization in (ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION, ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION)
+     ):
+         return
+     has_built_mxfp8 = isinstance(quant_config, ModelOptMxFp8Config)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/indexer.py b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+index 716b516..5d31a30 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -23,6 +23,10 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+ )
+ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
+ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
++from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++    use_sm8x_bf16_indexer,
++    use_sm8x_int8_indexer,
++)
+ from vllm.models.kimi_k3.common.dsa_cache import (
+     KimiK3IndexerBackend,
+     SelfAddressedMLASpec,
+@@ -71,6 +75,10 @@ def _max_prefill_buffer_size(
+     assert factor is not None, "sparse_mla_prefill_workspace_factor must be set"
+     hf_text_config = vllm_config.model_config.hf_text_config
+     if getattr(hf_text_config, "kv_lora_rank", None) is None:
++        if use_sm8x_bf16_indexer():
++            # MISTRAL (SM8x port): the same row budget as the builder's
++            # `get_max_prefill_buffer_size` on SM8x.
++            return max_model_len * factor
+         return max_model_len * (576 * 2 // 132) * factor
+     latent_bytes = (hf_text_config.kv_lora_rank + hf_text_config.qk_rope_head_dim) * 2
+     entry_bytes = cache_head_dim * cache_dtype.itemsize
+@@ -456,10 +464,21 @@ direct_register_custom_op(
+ )
+ 
+ 
+-def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
++def ml5_fp8_indexer(config: PreTrainedConfig) -> bool:
++    """Whether the indexer runs FP8 (as trained) or BF16. CUDA GPUs without
++    DeepGEMM (SM8x: no FP8 MQA-logits kernels, and Triton has no FP8 E4M3
++    below SM89) run the BF16 indexer of `sparse_attn_indexer_sm8x`."""
++    if use_sm8x_bf16_indexer():
++        return False
++    return bool(getattr(config, "dsa_fp8_indexer", True))
++
++
++def indexer_cache_row(
++    config: PreTrainedConfig, vllm_config: VllmConfig | None = None
++) -> tuple[int, torch.dtype]:
+     """Elements per token of the indexer key cache and their dtype."""
+     head_dim = config.index_head_dim
+-    if getattr(config, "dsa_fp8_indexer", True):
++    if ml5_fp8_indexer(config) or use_sm8x_int8_indexer(vllm_config):
+         return head_dim + head_dim // 128 * 4, torch.uint8
+     return head_dim, torch.bfloat16
+ 
+@@ -483,7 +502,7 @@ def _draft_row_bytes_per_token(
+     draft_attn = sum(lt == "full_attention" for lt in draft_layer_types)
+     if not draft_attn:
+         return 0
+-    draft_index_width, draft_index_dtype = indexer_cache_row(draft)
++    draft_index_width, draft_index_dtype = indexer_cache_row(draft, vllm_config)
+     return draft_attn * (
+         attn_page_size_1_token + draft_index_width * draft_index_dtype.itemsize
+     )
+@@ -505,7 +524,7 @@ def packed_hybrid_block_size(
+     num_indexers = sum(spec.has_indexer for spec in specs)
+     if not (num_attn and num_states and num_indexers):
+         return None
+-    index_width, index_dtype = indexer_cache_row(config)
++    index_width, index_dtype = indexer_cache_row(config, vllm_config)
+     row_bytes_per_token = (
+         num_attn * attn_page_size_1_token
+         + num_indexers * index_width * index_dtype.itemsize
+@@ -585,7 +604,7 @@ class MistralLarge5Indexer(nn.Module):
+         self.n_heads = config.index_n_heads
+         self.head_dim = config.index_head_dim
+         self.topk_tokens = config.index_topk
+-        self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
++        self.is_fp8 = ml5_fp8_indexer(config)
+         self.n_heads_padded = (
+             _padded_indexer_num_heads(self.n_heads) if self.is_fp8 else self.n_heads
+         )
+@@ -631,7 +650,7 @@ class MistralLarge5Indexer(nn.Module):
+             and vllm_config.parallel_config.prefill_context_parallel_size == 1
+         )
+ 
+-        cache_head_dim, cache_dtype = indexer_cache_row(config)
++        cache_head_dim, cache_dtype = indexer_cache_row(config, vllm_config)
+         self.k_cache = MistralIndexerCache(
+             head_dim=cache_head_dim,
+             dtype=cache_dtype,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+index e4a370f..33e25d0 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+@@ -53,6 +53,9 @@ ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
+ ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
+     "mistral_bf16_mxfp4_mxfp8_routed_experts"
+ )
++ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION = (
++    "mistral_w8a16_mxfp4_routed_experts"
++)
+ PACKED_MXFP4_ROUTED_EXPERTS = "packed_mxfp4_routed_experts"
+ 
+ 
+@@ -457,7 +460,9 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
+ 
+     @classmethod
+     def get_min_capability(cls) -> int:
+-        return 90
++        # SM8x (Ampere) serves packed MXFP4 experts through Marlin W4A16 (see
++        # get_quant_method); SM90+ keeps Humming / CuTe-DSL.
++        return 80
+ 
+     @classmethod
+     def from_config(  # type: ignore[override]
+@@ -499,6 +504,17 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
+         self, layer: torch.nn.Module, prefix: str
+     ) -> QuantizeMethodBase | None:
+         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
++            if current_platform.is_cuda() and not current_platform.has_device_capability(
++                90
++            ):
++                # SM8x: no FP8/FP4 tensor cores. Keep the packed MXFP4 experts
++                # and run them through the generic MXFP4 MoE method, whose
++                # oracle selects Marlin (W4A16, BF16 activations) here.
++                if not self.packed_routed_experts:
++                    raise NotImplementedError(
++                        "ML5 routed experts on SM8x need a packed MXFP4 checkpoint"
++                    )
++                return Mxfp4MoEMethod(moe=layer.moe_config)
+             if current_platform.is_device_capability(90):
+                 if self.packed_routed_experts:
+                     return Mxfp4MoEMethod(moe=layer.moe_config)
+@@ -561,3 +577,167 @@ class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(
+         if isinstance(layer, LinearBase | ParallelLMHead):
+             return UnquantizedLinearMethod()
+         return super().get_quant_method(layer, prefix)
++
++
++class OnlineInt8MarlinLinearMethod(UnquantizedLinearMethod):
++    """Load BF16 weights normally, then quantize online to Marlin W8A16 INT8."""
++
++    def __init__(self, group_size: int = -1) -> None:
++        super().__init__()
++        self.group_size = group_size
++        self._enabled = False
++        self.is_quantized_head = False
++        self._input_size_per_partition = 0
++        self._output_size_per_partition = 0
++        self._marlin_zp: torch.Tensor | None = None
++
++    def create_weights(
++        self,
++        layer: torch.nn.Module,
++        input_size_per_partition: int,
++        output_partition_sizes: list[int],
++        input_size: int,
++        output_size: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ):
++        super().create_weights(
++            layer,
++            input_size_per_partition,
++            output_partition_sizes,
++            input_size,
++            output_size,
++            params_dtype,
++            **extra_weight_attrs,
++        )
++        out_part = sum(output_partition_sizes)
++        self._input_size_per_partition = input_size_per_partition
++        self._output_size_per_partition = out_part
++        self._enabled = (
++            params_dtype in (torch.bfloat16, torch.float16)
++            and input_size_per_partition >= 128
++            and out_part >= 64
++            and input_size_per_partition % 128 == 0
++            and out_part % 64 == 0
++            and (
++                self.group_size == -1
++                or (
++                    input_size_per_partition % self.group_size == 0
++                    and self.group_size >= 32
++                )
++            )
++        )
++        self.is_quantized_head = self._enabled
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        if not self._enabled:
++            super().process_weights_after_loading(layer)
++            layer._already_called_process_weights_after_loading = True
++            return
++
++        from vllm import _custom_ops as ops
++        from vllm.model_executor.layers.quantization.online.int8 import (
++            quantize_int8_to_mp_layout,
++        )
++        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++            marlin_make_empty,
++            marlin_pad_dim,
++            marlin_pad_qweight,
++            marlin_pad_scales,
++            marlin_padded_nk,
++            marlin_permute_bias,
++            marlin_permute_scales,
++        )
++        from vllm.model_executor.utils import register_or_replace_parameter, replace_parameter
++        from vllm.scalar_type import scalar_types
++
++        weight = layer.weight.data
++        n, k = weight.shape
++        device = weight.device
++        packed, scales, _ = quantize_int8_to_mp_layout(weight, self.group_size)
++        packed_kn = packed.t().contiguous()
++        scales_kn = scales.t().contiguous()
++        padded_n, padded_k = marlin_padded_nk(n, k, self.group_size)
++        qweight = ops.gptq_marlin_repack(
++            marlin_pad_qweight(packed_kn, n, k, padded_n, padded_k),
++            size_k=padded_k,
++            size_n=padded_n,
++            num_bits=8,
++        )
++        w_scales = marlin_permute_scales(
++            marlin_pad_scales(scales_kn, n, k, padded_n, padded_k, self.group_size),
++            size_k=padded_k,
++            size_n=padded_n,
++            group_size=self.group_size,
++        )
++        # Replace the Parameter object itself so the larger BF16 storage is freed
++        # (replace_parameter intentionally retains oversized storage for reload).
++        del layer.weight
++        layer.register_parameter(
++            "weight", torch.nn.Parameter(qweight, requires_grad=False)
++        )
++        register_or_replace_parameter(
++            layer,
++            "weight_scale",
++            torch.nn.Parameter(w_scales, requires_grad=False),
++        )
++        self._marlin_zp = marlin_make_empty(device)
++        if hasattr(layer, "bias") and layer.bias is not None:
++            replace_parameter(
++                layer,
++                "bias",
++                marlin_permute_bias(marlin_pad_dim(layer.bias.data, n, padded_n)),
++            )
++        layer._already_called_process_weights_after_loading = True
++
++    def apply(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if not self._enabled:
++            return super().apply(layer, x, bias)
++
++        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++            apply_gptq_marlin_linear,
++        )
++        from vllm.scalar_type import scalar_types
++
++        return apply_gptq_marlin_linear(
++            input=x,
++            weight=layer.weight,
++            weight_scale=layer.weight_scale,
++            weight_zp=self._marlin_zp,
++            workspace=None,
++            wtype=scalar_types.uint8b128,
++            output_size_per_partition=self._output_size_per_partition,
++            input_size_per_partition=self._input_size_per_partition,
++            bias=bias,
++        )
++
++
++class MistralW8A16Mxfp4RoutedExpertsConfig(
++    MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
++):
++    """MXFP4 routed experts + online W8A16 Marlin INT8 trunk and lm_head."""
++
++    _SKIP_SUBSTRINGS = ("w_decay_beta", "conv1d", "indexer")
++
++    @classmethod
++    def get_name(cls) -> str:  # type: ignore[override]
++        return ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION
++
++    def get_quant_method(
++        self, layer: torch.nn.Module, prefix: str
++    ) -> QuantizeMethodBase | None:
++        if isinstance(layer, LinearBase | ParallelLMHead):
++            if (
++                any(s in prefix for s in self._SKIP_SUBSTRINGS)
++                or prefix.endswith(".gate")
++            ):
++                return UnquantizedLinearMethod()
++            return OnlineInt8MarlinLinearMethod(group_size=-1)
++        return super().get_quant_method(layer, prefix)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+index e545bc6..9359159 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -225,7 +225,9 @@ class MistralSparseMQABackend(AttentionBackend):
+ 
+     @classmethod
+     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+-        return capability.major in (9, 10)
++        # SM8x runs the BF16 Triton kernels (BF16 KV cache only: Triton has no
++        # FP8 E4M3 below SM89).
++        return capability.major in (8, 9, 10)
+ 
+     @classmethod
+     def is_sparse(cls) -> bool:
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py
+index 9401c60..5b7ed91 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py
+@@ -11,7 +11,8 @@ import math
+ 
+ import torch
+ 
+-from vllm.triton_utils import tl, triton
++from vllm.platforms import current_platform
++from vllm.triton_utils import tl, tldevice, triton
+ 
+ FP8_ROW_BYTES = 528
+ _HEAD_SIZE = 256
+@@ -66,6 +67,51 @@ def _write_fp8_rows_kernel(
+             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
+ 
+ 
++
++
++@triton.jit
++def _write_int8_rows_kernel(
++    key_ptr: tl.tensor,
++    value_ptr: tl.tensor,
++    key_stride: tl.tensor,
++    value_stride: tl.tensor,
++    cache_ptr: tl.tensor,
++    block_stride: tl.tensor,
++    slot_mapping_ptr: tl.tensor,
++    block_size: tl.tensor,
++    amax_floor: tl.tensor,
++    HEAD_SIZE: tl.constexpr,
++    GROUP: tl.constexpr,
++    ROW_BYTES: tl.constexpr,
++) -> None:
++    token = tl.program_id(0).to(tl.int64)
++    slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
++    if slot < 0:
++        return
++    row = (
++        cache_ptr
++        + (slot // block_size) * block_stride
++        + (slot % block_size) * ROW_BYTES
++    )
++    scales = (row + 2 * HEAD_SIZE).to(tl.pointer_type(tl.float32))
++    cols = tl.arange(0, GROUP)
++    for part in tl.static_range(2):
++        if part == 0:
++            src = key_ptr + token * key_stride
++        else:
++            src = value_ptr + token * value_stride
++        for group in tl.static_range(HEAD_SIZE // GROUP):
++            x = tl.load(src + group * GROUP + cols).to(tl.float32)
++            amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor.to(tl.float32))
++            scale = tl.maximum(amax / 127.0, 1e-30)
++            quant = tl.clamp(tldevice.rint(x / scale), -127.0, 127.0).to(tl.int8)
++            tl.store(
++                row + part * HEAD_SIZE + group * GROUP + cols,
++                quant.to(tl.uint8, bitcast=True),
++            )
++            tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
++
++
+ def write_fp8_rows(
+     key: torch.Tensor,
+     value: torch.Tensor,
+@@ -96,6 +142,23 @@ def write_fp8_rows(
+     num_tokens = slot_mapping.shape[0]
+     if num_tokens == 0:
+         return
++    if current_platform.is_cuda() and not current_platform.has_device_capability(89):
++        _write_int8_rows_kernel[(num_tokens,)](
++            key,
++            value,
++            key.stride(0),
++            value.stride(0),
++            cache,
++            cache.stride(0),
++            slot_mapping,
++            cache.shape[1],
++            127.0 * float(scale_floor),
++            HEAD_SIZE=_HEAD_SIZE,
++            GROUP=_GROUP,
++            ROW_BYTES=FP8_ROW_BYTES,
++            num_warps=1,
++        )
++        return
+     _write_fp8_rows_kernel[(num_tokens,)](
+         key,
+         value,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+index 8382332..d88c4c8 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py
+@@ -22,9 +22,17 @@ import torch
+ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+     FP8_ROW_BYTES,
+ )
++from vllm.platforms import current_platform
+ from vllm.triton_utils import LOG2E, LOGE2, tl, triton
+ from vllm.utils.platform_utils import num_compute_units
+ 
++
++@functools.cache
++def _kv_quant_view_dtype() -> torch.dtype:
++    if current_platform.is_cuda() and not current_platform.has_device_capability(89):
++        return torch.int8
++    return torch.float8_e4m3fn
++
+ _HEAD_DIM = 256
+ _GROUP_SIZE = 128
+ _MAX_NUM_HEADS = 128
+@@ -828,7 +836,7 @@ def _run_sparse_mqa(
+         if is_fp8:
+             _sparse_mqa_fp8_final_kernel[grid](
+                 q,
+-                kv.view(torch.float8_e4m3fn),
++                kv.view(_kv_quant_view_dtype()),
+                 kv,
+                 indices,
+                 topk_len_arg,
+@@ -895,7 +903,7 @@ def _run_sparse_mqa(
+     if is_fp8:
+         _sparse_mqa_fp8_split_kernel[split_grid](
+             q,
+-            kv.view(torch.float8_e4m3fn),
++            kv.view(_kv_quant_view_dtype()),
+             kv,
+             indices,
+             topk_len_arg,
+@@ -1068,7 +1076,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
+     if num_rows == 0:
+         return out
+     _gather_mqa_fp8_rows_kernel[(num_rows,)](
+-        kv.view(torch.float8_e4m3fn),
++        kv.view(_kv_quant_view_dtype()),
+         kv,
+         kv.stride(0),
+         kv.shape[0],
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 3c1a40d..52bd551 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -916,6 +916,15 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
+     # size while still fitting within the flashmla_sparse workspace.
+     # For DeepSeek-V3.2, the max_model_len is 163840.
+     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
++    from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
++        use_sm8x_bf16_indexer,
++    )
++
++    if use_sm8x_bf16_indexer():
++        # MISTRAL (SM8x port): the BF16 indexer gathers 256-byte rows and
++        # shares no FlashMLA sparse workspace, so budget factor * max_model_len
++        # rows (128 MiB at 262144 x 2) rather than ~8x that.
++        return max_model_len * factor
+     return max_model_len * (576 * 2 // 132) * factor
+ 
+ 
+@@ -966,11 +975,26 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
+     )
+ 
+ 
++def _plans_deep_gemm_schedule() -> bool:
++    """Whether decode metadata carries DeepGEMM's paged-logits schedule. A
++    vLLM install bundles DeepGEMM, so it imports on GPUs it has no kernels for
++    (SM8x), whose BF16 indexer needs no schedule."""
++    return (
++        current_platform.is_cuda()
++        and has_deep_gemm()
++        and current_platform.support_deep_gemm()
++    )
++
++
+ def _supports_native_decode(next_n: int) -> bool:
+     """Whether decode can pass `next_n` Q rows per request to the kernel
+     instead of flattening to one single-token row per query, which re-reads
+     the KV tile once per row.
+     """
++    if current_platform.is_cuda() and not current_platform.support_deep_gemm():
++        # MISTRAL (SM8x port): the BF16 indexer's paged logits kernel scores
++        # one row per query token, so MTP decode is flattened.
++        return next_n == 1
+     if not (current_platform.is_cuda() and has_deep_gemm()):
+         return next_n in (1, 2)
+     if current_platform.is_device_capability_family(100):
+@@ -1902,7 +1926,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+ 
+             # DeepGEMM is required for the paged MQA logits on CUDA devices
+             schedule_metadata = self.scheduler_metadata_buffer
+-            if current_platform.is_cuda() and has_deep_gemm():
++            if _plans_deep_gemm_schedule():
+                 metadata = get_paged_mqa_logits_metadata(
+                     seq_lens,
+                     self.kv_cache_spec.num_states,
+@@ -1985,7 +2009,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
+             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
+         decode.decode_lens.fill_(1)
+ 
+-        if current_platform.is_cuda() and has_deep_gemm():
++        if _plans_deep_gemm_schedule():
+             # One slot per SM: drafts decode one token, so no KV multicast.
+             schedule_metadata = get_paged_mqa_logits_metadata(
+                 decode.seq_lens,
+diff --git a/vllm/v1/worker/gpu/sample/prompt_logprob.py b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+index c5d99ac..5da3e60 100644
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -17,7 +17,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++CHUNK_SIZE = 128
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

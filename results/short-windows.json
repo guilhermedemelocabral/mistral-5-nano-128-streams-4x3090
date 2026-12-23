@@ -1,0 +1,347 @@
+{
+ "what": "Earlier runs with 8 s of warm-up and a 20 s window. Do NOT compare 64 with 128 here: at 128 almost no request ends inside the window (mostly decoding), at 64 a whole wave of new prompts falls in it, and repeated runs reused the prefix cache. Kept because they are the only comparison between these server variants at the same number of requests.",
+ "arms": [
+  {
+   "arm": "64 slots (previous batch mode)",
+   "kv_pool_tokens": 8815147,
+   "concurrent_32": [
+    {
+     "total_tok_s": 1558,
+     "running": 31.2,
+     "per_request_tok_s": 49.9,
+     "interval_ms": 19.39,
+     "first_token_ms_median": 247,
+     "first_token_ms_worst": 927,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0413,
+     "errors": 0
+    }
+   ],
+   "concurrent_64": [
+    {
+     "total_tok_s": 1739,
+     "running": 62.9,
+     "per_request_tok_s": 27.6,
+     "interval_ms": 31.49,
+     "first_token_ms_median": 961,
+     "first_token_ms_worst": 2517,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0928,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 1890,
+     "running": 62.7,
+     "per_request_tok_s": 30.2,
+     "interval_ms": 30.89,
+     "first_token_ms_median": 1455,
+     "first_token_ms_worst": 2361,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0847,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "128 slots, one 64-row pass in the dense kernels, new requests admitted every 8 steps",
+   "kv_pool_tokens": 8548560,
+   "concurrent_128": [
+    {
+     "total_tok_s": 2044,
+     "running": 126.3,
+     "per_request_tok_s": 16.2,
+     "interval_ms": 54.47,
+     "first_token_ms_median": 473,
+     "first_token_ms_worst": 607,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2317,
+     "running": 127.7,
+     "per_request_tok_s": 18.2,
+     "interval_ms": 54.63,
+     "first_token_ms_median": 512,
+     "first_token_ms_worst": 608,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2311,
+     "running": 127.9,
+     "per_request_tok_s": 18.1,
+     "interval_ms": 54.75,
+     "first_token_ms_median": 434,
+     "first_token_ms_worst": 614,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1674,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "128 slots, one 64-row pass",
+   "kv_pool_tokens": 8548560,
+   "concurrent_32": [
+    {
+     "total_tok_s": 1504,
+     "running": 31.3,
+     "per_request_tok_s": 48.1,
+     "interval_ms": 20.02,
+     "first_token_ms_median": 309,
+     "first_token_ms_worst": 671,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0426,
+     "errors": 0
+    }
+   ],
+   "concurrent_64": [
+    {
+     "total_tok_s": 1706,
+     "running": 60.5,
+     "per_request_tok_s": 28.2,
+     "interval_ms": 31.4,
+     "first_token_ms_median": 1478,
+     "first_token_ms_worst": 3108,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0863,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 1890,
+     "running": 63.7,
+     "per_request_tok_s": 29.7,
+     "interval_ms": 31.43,
+     "first_token_ms_median": 357,
+     "first_token_ms_worst": 729,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0873,
+     "errors": 0
+    }
+   ],
+   "concurrent_128": [
+    {
+     "total_tok_s": 1682,
+     "running": 116.8,
+     "per_request_tok_s": 14.4,
+     "interval_ms": 54.12,
+     "first_token_ms_median": 262,
+     "first_token_ms_worst": 262,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1695,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2314,
+     "running": 128.0,
+     "per_request_tok_s": 18.1,
+     "interval_ms": 54.74,
+     "first_token_ms_median": 221,
+     "first_token_ms_worst": 304,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1684,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2329,
+     "running": 128.0,
+     "per_request_tok_s": 18.2,
+     "interval_ms": 54.59,
+     "first_token_ms_median": 196,
+     "first_token_ms_worst": 234,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1726,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "128 slots, one 64-row pass, 32 blocks per exchange (the build before this one), test server",
+   "kv_pool_tokens": 8548560,
+   "concurrent_64": [
+    {
+     "total_tok_s": 1708,
+     "running": 60.4,
+     "per_request_tok_s": 28.3,
+     "interval_ms": 31.22,
+     "first_token_ms_median": 1517,
+     "first_token_ms_worst": 3243,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0863,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 1909,
+     "running": 63.2,
+     "per_request_tok_s": 30.2,
+     "interval_ms": 31.29,
+     "first_token_ms_median": 438,
+     "first_token_ms_worst": 749,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0863,
+     "errors": 0
+    }
+   ],
+   "concurrent_128": [
+    {
+     "total_tok_s": 1734,
+     "running": 114.8,
+     "per_request_tok_s": 15.1,
+     "interval_ms": 53.29,
+     "first_token_ms_median": 202,
+     "first_token_ms_worst": 203,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2356,
+     "running": 128.0,
+     "per_request_tok_s": 18.4,
+     "interval_ms": 53.62,
+     "first_token_ms_median": 201,
+     "first_token_ms_worst": 226,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2341,
+     "running": 128.0,
+     "per_request_tok_s": 18.3,
+     "interval_ms": 53.76,
+     "first_token_ms_median": 196,
+     "first_token_ms_worst": 244,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1695,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "the build before this one, as deployed",
+   "concurrent_128": [
+    {
+     "total_tok_s": 2229,
+     "running": 128.0,
+     "per_request_tok_s": 17.4,
+     "interval_ms": 52.82,
+     "first_token_ms_median": 199,
+     "first_token_ms_worst": 199,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2364,
+     "running": 127.9,
+     "per_request_tok_s": 18.5,
+     "interval_ms": 53.06,
+     "first_token_ms_median": 201,
+     "first_token_ms_worst": 228,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1695,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "the build before this one, as deployed, later, with other jobs running on the host",
+   "concurrent_128": [
+    {
+     "total_tok_s": 2064,
+     "running": 128.0,
+     "per_request_tok_s": 16.1,
+     "interval_ms": 60.94,
+     "first_token_ms_median": 230,
+     "first_token_ms_worst": 272,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1664,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "128 slots, step split into two overlapped halves (VLLM_HYBRID_DBO=1), 32-row passes",
+   "kv_pool_tokens": 8097583,
+   "concurrent_64": [
+    {
+     "total_tok_s": 1658,
+     "running": 64.0,
+     "per_request_tok_s": 25.9,
+     "interval_ms": 38.19,
+     "first_token_ms_median": 146,
+     "first_token_ms_worst": 176,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.0933,
+     "errors": 0
+    }
+   ],
+   "concurrent_128": [
+    {
+     "total_tok_s": 1935,
+     "running": 127.2,
+     "per_request_tok_s": 15.2,
+     "interval_ms": 58.31,
+     "first_token_ms_median": 270,
+     "first_token_ms_worst": 304,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1756,
+     "errors": 0
+    }
+   ]
+  },
+  {
+   "arm": "same, one 64-row pass, requests admitted every 8 steps",
+   "kv_pool_tokens": 8128685,
+   "concurrent_128": [
+    {
+     "total_tok_s": 1903,
+     "running": 125.1,
+     "per_request_tok_s": 15.2,
+     "interval_ms": 58.89,
+     "first_token_ms_median": 456,
+     "first_token_ms_worst": 479,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1761,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 1970,
+     "running": 122.8,
+     "per_request_tok_s": 16.0,
+     "interval_ms": 60.26,
+     "first_token_ms_median": 464,
+     "first_token_ms_worst": 464,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.1804,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2079,
+     "running": 127.8,
+     "per_request_tok_s": 16.3,
+     "interval_ms": 61.14,
+     "first_token_ms_median": 483,
+     "first_token_ms_worst": 656,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.175,
+     "errors": 0
+    },
+    {
+     "total_tok_s": 2085,
+     "running": 127.8,
+     "per_request_tok_s": 16.3,
+     "interval_ms": 61.16,
+     "first_token_ms_median": 402,
+     "first_token_ms_worst": 678,
+     "preemptions": 0.0,
+     "kv_cache_peak": 0.175,
+     "errors": 0
+    }
+   ]
+  }
+ ]
+}

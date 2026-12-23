@@ -1,0 +1,29 @@
+mistral-5-nano-128-streams-4x3090
+Copyright 2026 Guilherme de Melo Cabral
+
+Patches, scripts, tests and measurements for serving Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) to 128 requests at the
+same time on four 24 GB Ampere GPUs. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains or modifies work by others:
+
+- Mistral's vLLM fork, https://github.com/mistral/Mistral5-NemoChonk-Preview, commit
+  16916ca8d880553d3fa46e40715654c1b6d2f2c3, and vLLM, https://github.com/vllm-project/vllm. Apache License 2.0.
+  The files in patches/ are modifications to that code and contain excerpts of it as diff context.
+
+- tonyd2wild/Mistral5-NemoChonk-Nano-4x-RTX3090, commit e892d3a0b749095653b6ca35f31c1ddfb39f8943, Copyright 2026 Tech2wild.
+  Apache License 2.0. patches/01-tonyd2wild-4x3090-sm8x.diff is its patches/00-all-sm8x.diff, unmodified.
+  scripts/install.sh is adapted from its install script, and the engine flags in scripts/serve.sh follow its serve script.
+
+- lulakien/qwen4-35b-a3b-2x3090, commit 40e5cb27f43a0668a15732ddcb48baac0c4c070c. Apache License 2.0.
+  Patch 02: sm86_hostar/hostar.py is its patches/hostll/hostar.py (two-rank exchange through mapped host memory) with small
+  changes. Patch 03: hostn.py, hoststream.py, hostcut.py and hostpick.py extend that protocol to four ranks and reuse its base
+  primitives; sm86_skinny.py is adapted from its patches/skinny86/skinny86.py, including the INT8 path.
+
+- Pull requests to the Mistral fork, in patch 02: #15 by Sifr-Dev (Gated DeltaProduct Householder decode fused in Triton), #21 by
+  moritzscheele (GDP log decays and betas in one kernel), #24 by lhl (parser lexer cache). Open when they were taken.
+- Pull request to vLLM, in patch 02: #75718 by gitbisector (Mistral 5 MTP: residual fed to the shortcut MoE). Merged upstream.
+
+No model weights are included. Mistral 5 Nano is released by Mistral under the Mistral 5 Ecosystem Open-Weight License, which governs
+any use of the weights.
+
+Unofficial community work. Not affiliated with or endorsed by Mistral AI, NVIDIA or the vLLM project.

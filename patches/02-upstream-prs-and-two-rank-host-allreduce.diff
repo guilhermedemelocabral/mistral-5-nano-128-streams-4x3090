@@ -1,0 +1,1128 @@
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 034fb5f..dcdc8de 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -28,6 +28,61 @@ from .base_device_communicator import DeviceCommunicatorBase
+ 
+ logger = init_logger(__name__)
+ 
++
++# sm8x patch: directory holding hostar.py (the opt-in host-memory collective); override with
++# VLLM_HOST_ALLREDUCE_DIR.
++_SM86_HOSTAR_DIR = os.environ.get("VLLM_HOST_ALLREDUCE_DIR") or os.path.join(
++    os.path.dirname(os.path.abspath(__file__)), "sm86_hostar"
++)
++
++
++def _init_host_collective(cpu_group, ranks, rank_in_group, device, cap=None, blocks=None,
++                          what="all-reduce"):
++    """sm8x patch: set up the TP2 host-memory all-reduce / all-gather (sm86_hostar/hostar.py).
++
++    Opt-in through VLLM_HOST_ALLREDUCE=1. Both ranks mmap the same zeroed /dev/shm file,
++    cudaHostRegister it (mapped) and look rows up through UVA; the file is unlinked once both
++    maps exist, so nothing is left behind.
++    """
++    import sys
++    import uuid
++
++    import torch.distributed as dist
++
++    sys.path.insert(0, _SM86_HOSTAR_DIR)
++    # Build (or load) the kernel before any collective: a failure on one rank must not leave the
++    # peer inside a barrier, so both ranks exchange a MIN flag first and fall back to NCCL
++    # together if either could not build.
++    ok = True
++    try:
++        from hostar import HostAllReduce, create_shm, ext as _hostar_build
++
++        _hostar_build()
++    except Exception:
++        logger.exception("hostar unavailable; keeping NCCL for this collective")
++        ok = False
++    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
++    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=cpu_group)
++    if int(flag.item()) == 0:
++        return None
++
++    if cap is None:
++        cap = int(os.environ.get("VLLM_HOST_ALLREDUCE_MAX_BYTES", str(256 << 10)))
++    if blocks is None:
++        blocks = int(os.environ.get("VLLM_HOST_ALLREDUCE_BLOCKS", "4"))
++    name = [f"vllm_hostar_{uuid.uuid4().hex[:12]}" if rank_in_group == 0 else None]
++    dist.broadcast_object_list(name, src=ranks[0], group=cpu_group)
++    if rank_in_group == 0:
++        create_shm(name[0], cap)
++    dist.barrier(group=cpu_group)
++    torch.cuda.set_device(device)
++    har = HostAllReduce(name[0], rank_in_group, cap, device, blocks=blocks)
++    dist.barrier(group=cpu_group)
++    if rank_in_group == 0:
++        os.unlink(f"/dev/shm/{name[0]}")
++    logger.info("Host-memory TP2 %s enabled (max %d bytes, %d CTAs)", what, cap, blocks)
++    return har
++
+ # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
+ # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
+ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+@@ -226,6 +281,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         if self.world_size > 1:
+             self._log_all_reduce_backend_selection()
+ 
++        # sm8x patch: all-reduce of small tensors (decode steps) through mapped host memory, for cards without P2P.
++        # Ported from lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0). Adds in fp32 and gives the same bits as NCCL; above the size
++        # limit NCCL is used. Opt-in: VLLM_HOST_ALLREDUCE=1. Two-rank "tp" groups only.
++        self.host_ar = None
++        if (
++            os.environ.get("VLLM_HOST_ALLREDUCE", "0") == "1"
++            and unique_name.split(":")[0] == "tp"
++            and self.world_size == 2
++        ):
++            self.host_ar = _init_host_collective(
++                self.cpu_group, self.ranks, self.rank_in_group, self.device
++            )
++
+         if self.use_all2all:
+             if self.all2all_backend in ("naive", "allgather_reducescatter"):
+                 from .all2all import AgRsAll2AllManager
+@@ -419,6 +487,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+ 
+     def all_reduce(self, input_):
++        # sm8x patch: host-memory all-reduce first, when enabled and the tensor is eligible.
++        host_ar = getattr(self, "host_ar", None)
++        if host_ar is not None and host_ar.eligible(input_):
++            return host_ar.all_reduce(input_)
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+             fi_ar_comm is not None
+diff --git a/vllm/distributed/device_communicators/sm86_hostar/hostar.py b/vllm/distributed/device_communicators/sm86_hostar/hostar.py
+new file mode 100644
+index 0000000..3ecb805
+--- /dev/null
++++ b/vllm/distributed/device_communicators/sm86_hostar/hostar.py
+@@ -0,0 +1,314 @@
++# Source: lulakien/qwen4-35b-a3b-2x3090 @ 40e5cb2 (Apache-2.0), patches/hostll/hostar.py, with small changes to fit this fork.
++# Opt-in, sm_86 only. The docstring below is the original one.
++"""TP2 all-reduce / all-gather through mapped pinned host memory, for GPUs without P2P (RTX 3090 GeForce).
++
++Each rank's kernel: every CTA copies its chunk of the input into this rank's host slot, fences
++(__threadfence_system), publishes a per-CTA sequence number in host memory, spins until the peer's CTA
++has published the same sequence number, then reads the peer chunk and writes in + peer (fp32 add,
++rounded once; a+b == b+a, so both ranks get bit-identical results). The sequence counters live in
++device memory and are bumped by the kernel itself, so the op is CUDA-graph safe.
++The host buffer is a /dev/shm file mmapped by both processes and cudaHostRegister'ed (mapped).
++
++Ported unchanged from the Inkling 2 Mini recipe for the vLLM 0.1.dev26393 image; only difference:
++the elementwise add also accepts float32 (two ranks apply a single fp32 add either way, so it is
++still bit-identical to NCCL's two-rank all-reduce).
++"""
++import ctypes
++import mmap
++import os
++
++import torch
++from torch.utils.cpp_extension import load_inline
++
++CUDA_SRC = r"""
++#include <torch/extension.h>
++#include <cuda_bf16.h>
++#include <c10/cuda/CUDAStream.h>
++#include <c10/cuda/CUDAGuard.h>
++
++// host layout: [flags: 2 ranks x MAXB CTAs x 32 uint32 (128 B each)] [slot(rank, parity): 4 x cap bytes]
++// Slots are double-buffered by sequence parity: when a rank starts call k+1 the peer may still be
++// reading this rank's slot for call k (it has published call k, so it has finished call k-1).
++constexpr int MAXB = 256;
++
++__device__ __forceinline__ unsigned ld_volatile(const unsigned* p) {
++  unsigned v; asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;
++}
++__device__ __forceinline__ float to_f(__nv_bfloat16 x) { return __bfloat162float(x); }
++__device__ __forceinline__ float to_f(__half x) { return __half2float(x); }
++__device__ __forceinline__ float to_f(float x) { return x; }
++template <typename T> __device__ __forceinline__ T from_f(float x);
++template <> __device__ __forceinline__ __nv_bfloat16 from_f(float x) { return __float2bfloat16_rn(x); }
++template <> __device__ __forceinline__ __half from_f(float x) { return __float2half_rn(x); }
++template <> __device__ __forceinline__ float from_f(float x) { return x; }
++
++template <typename T>
++__global__ void hostar_kernel(const T* inp, T* outp, int64_t n, char* host,
++                              int64_t cap, int rank, unsigned* seq) {
++  const int b = blockIdx.x, nb = gridDim.x;
++  unsigned* flags = reinterpret_cast<unsigned*>(host);
++  const int64_t nvec = n * sizeof(T) / 16;          // n * sizeof(T) is a multiple of 16 (checked on host)
++  const int64_t per = (nvec + nb - 1) / nb;
++  const int64_t lo = b * per, hi = min(nvec, lo + per);
++  const uint4* d = reinterpret_cast<const uint4*>(inp);
++  uint4* o = reinterpret_cast<uint4*>(outp);
++  __shared__ unsigned s;
++  if (threadIdx.x == 0) { s = seq[b] + 1; seq[b] = s; }
++  __syncthreads();
++  const unsigned my = s;
++  uint4* mine = reinterpret_cast<uint4*>(host + 2 * MAXB * 128 + (rank * 2 + (my & 1)) * cap);
++  const uint4* peer = reinterpret_cast<const uint4*>(host + 2 * MAXB * 128 + ((1 - rank) * 2 + (my & 1)) * cap);
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) mine[i] = d[i];
++  __threadfence_system();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    volatile unsigned* f = flags + (rank * MAXB + b) * 32;
++    *f = my;
++    __threadfence_system();
++    const unsigned* pf = flags + ((1 - rank) * MAXB + b) * 32;
++    while (ld_volatile(pf) - my > 0x7fffffffu) {}  // wait until peer seq >= my (wrap-safe)
++  }
++  __syncthreads();
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
++    uint4 a = d[i];
++    uint4 p;
++    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(p.x), "=r"(p.y), "=r"(p.z), "=r"(p.w) : "l"(peer + i));
++    T* av = reinterpret_cast<T*>(&a);
++    const T* pv = reinterpret_cast<const T*>(&p);
++#pragma unroll
++    for (int j = 0; j < 16 / (int)sizeof(T); ++j) av[j] = from_f<T>(to_f(av[j]) + to_f(pv[j]));
++    o[i] = a;
++  }
++}
++
++// [hostll] LL ("low-latency") variant for small messages, as in NCCL's LL protocol: every 8-byte word in host
++// memory carries 4 data bytes plus the call's sequence number as a flag, written by one 16-byte volatile store
++// ({d0, seq, d1, seq}). The reader polls the peer's words until both flags equal its own sequence number, so there
++// is no __threadfence_system and no separate flag round trip. Same fp32 add as hostar_kernel, so the result is
++// bit-identical. LL words live in their own region (never shared with the raw slots), double-buffered by parity.
++template <typename T>
++__global__ void hostll_kernel(const T* inp, T* outp, int64_t n, char* llbase,
++                              int64_t llcap, int rank, unsigned* seq) {
++  const int b = blockIdx.x, nb = gridDim.x;
++  const int64_t nv = n * sizeof(T) / 8;            // 8 data bytes per 16-byte LL store
++  const int64_t per = (nv + nb - 1) / nb;
++  const int64_t lo = b * per, hi = min(nv, lo + per);
++  const uint2* d = reinterpret_cast<const uint2*>(inp);
++  uint2* o = reinterpret_cast<uint2*>(outp);
++  __shared__ unsigned s;
++  if (threadIdx.x == 0) { s = seq[b] + 1; seq[b] = s; }
++  __syncthreads();
++  const unsigned my = s;
++  uint4* mine = reinterpret_cast<uint4*>(llbase + (rank * 2 + (my & 1)) * llcap);
++  const uint4* peer = reinterpret_cast<const uint4*>(llbase + ((1 - rank) * 2 + (my & 1)) * llcap);
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
++    uint2 v = d[i];
++    asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
++                 :: "l"(mine + i), "r"(v.x), "r"(my), "r"(v.y), "r"(my) : "memory");
++  }
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
++    uint4 p;
++    do {
++      asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++                   : "=r"(p.x), "=r"(p.y), "=r"(p.z), "=r"(p.w) : "l"(peer + i));
++    } while (p.y != my || p.w != my);
++    uint2 a = d[i];
++    uint2 q = make_uint2(p.x, p.z);
++    T* av = reinterpret_cast<T*>(&a);
++    const T* pv = reinterpret_cast<const T*>(&q);
++#pragma unroll
++    for (int j = 0; j < 8 / (int)sizeof(T); ++j) av[j] = from_f<T>(to_f(av[j]) + to_f(pv[j]));
++    o[i] = a;
++  }
++}
++
++void hostll(torch::Tensor inp, torch::Tensor out, int64_t ll_ptr, int64_t llcap, int64_t rank,
++            torch::Tensor seq, int64_t blocks, int64_t threads) {
++  TORCH_CHECK(inp.is_contiguous() && out.is_contiguous() && inp.numel() == out.numel());
++  TORCH_CHECK(inp.scalar_type() == out.scalar_type() && (inp.numel() * inp.element_size()) % 16 == 0);
++  TORCH_CHECK(2 * inp.numel() * inp.element_size() <= llcap && blocks <= MAXB && seq.numel() >= blocks);
++  const c10::cuda::CUDAGuard guard(inp.device());
++  auto stream = c10::cuda::getCurrentCUDAStream(inp.device().index());
++  char* ll = reinterpret_cast<char*>(ll_ptr);
++  unsigned* sq = reinterpret_cast<unsigned*>(seq.data_ptr());
++  if (inp.scalar_type() == at::kBFloat16)
++    hostll_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr()),
++        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), inp.numel(), ll, llcap, rank, sq);
++  else if (inp.scalar_type() == at::kHalf)
++    hostll_kernel<__half><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const __half*>(inp.data_ptr()),
++        reinterpret_cast<__half*>(out.data_ptr()), inp.numel(), ll, llcap, rank, sq);
++  else if (inp.scalar_type() == at::kFloat)
++    hostll_kernel<float><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const float*>(inp.data_ptr()),
++        reinterpret_cast<float*>(out.data_ptr()), inp.numel(), ll, llcap, rank, sq);
++  else TORCH_CHECK(false, "bf16/fp16/fp32 only");
++}
++
++// out = inp (this rank) + inp (peer); out may alias inp.
++void hostar(torch::Tensor inp, torch::Tensor out, int64_t host_ptr, int64_t cap, int64_t rank,
++            torch::Tensor seq, int64_t blocks, int64_t threads) {
++  TORCH_CHECK(inp.is_contiguous() && out.is_contiguous() && inp.numel() == out.numel());
++  TORCH_CHECK(inp.scalar_type() == out.scalar_type() && (inp.numel() * inp.element_size()) % 16 == 0);
++  TORCH_CHECK(inp.numel() * inp.element_size() <= cap && blocks <= MAXB && seq.numel() >= blocks);
++  const c10::cuda::CUDAGuard guard(inp.device());
++  auto stream = c10::cuda::getCurrentCUDAStream(inp.device().index());
++  char* host = reinterpret_cast<char*>(host_ptr);
++  unsigned* sq = reinterpret_cast<unsigned*>(seq.data_ptr());
++  if (inp.scalar_type() == at::kBFloat16)
++    hostar_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr()),
++        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), inp.numel(), host, cap, rank, sq);
++  else if (inp.scalar_type() == at::kHalf)
++    hostar_kernel<__half><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const __half*>(inp.data_ptr()),
++        reinterpret_cast<__half*>(out.data_ptr()), inp.numel(), host, cap, rank, sq);
++  else if (inp.scalar_type() == at::kFloat)
++    hostar_kernel<float><<<blocks, threads, 0, stream>>>(
++        reinterpret_cast<const float*>(inp.data_ptr()),
++        reinterpret_cast<float*>(out.data_ptr()), inp.numel(), host, cap, rank, sq);
++  else TORCH_CHECK(false, "bf16/fp16/fp32 only");
++}
++// All-gather: out = [rank0 input ; rank1 input] (byte copy, any dtype). Same slot/flag/seq protocol.
++__global__ void hostag_kernel(const uint4* d, uint4* o, int64_t nvec, char* host, int64_t cap, int rank,
++                              unsigned* seq) {
++  const int b = blockIdx.x, nb = gridDim.x;
++  unsigned* flags = reinterpret_cast<unsigned*>(host);
++  const int64_t per = (nvec + nb - 1) / nb;
++  const int64_t lo = b * per, hi = min(nvec, lo + per);
++  __shared__ unsigned s;
++  if (threadIdx.x == 0) { s = seq[b] + 1; seq[b] = s; }
++  __syncthreads();
++  const unsigned my = s;
++  uint4* mine = reinterpret_cast<uint4*>(host + 2 * MAXB * 128 + (rank * 2 + (my & 1)) * cap);
++  const uint4* peer = reinterpret_cast<const uint4*>(host + 2 * MAXB * 128 + ((1 - rank) * 2 + (my & 1)) * cap);
++  uint4* own_out = o + rank * nvec;
++  uint4* peer_out = o + (1 - rank) * nvec;
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) { uint4 v = d[i]; mine[i] = v; own_out[i] = v; }
++  __threadfence_system();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    volatile unsigned* f = flags + (rank * MAXB + b) * 32;
++    *f = my;
++    __threadfence_system();
++    const unsigned* pf = flags + ((1 - rank) * MAXB + b) * 32;
++    while (ld_volatile(pf) - my > 0x7fffffffu) {}
++  }
++  __syncthreads();
++  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
++    uint4 p;
++    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(p.x), "=r"(p.y), "=r"(p.z), "=r"(p.w) : "l"(peer + i));
++    peer_out[i] = p;
++  }
++}
++
++void hostag(torch::Tensor inp, torch::Tensor out, int64_t host_ptr, int64_t cap, int64_t rank,
++            torch::Tensor seq, int64_t blocks, int64_t threads) {
++  const int64_t nbytes = inp.numel() * inp.element_size();
++  TORCH_CHECK(inp.is_contiguous() && out.is_contiguous() && out.numel() == 2 * inp.numel());
++  TORCH_CHECK(inp.scalar_type() == out.scalar_type() && nbytes % 16 == 0 && nbytes <= cap);
++  TORCH_CHECK(blocks <= MAXB && seq.numel() >= blocks);
++  const c10::cuda::CUDAGuard guard(inp.device());
++  auto stream = c10::cuda::getCurrentCUDAStream(inp.device().index());
++  hostag_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const uint4*>(inp.data_ptr()),
++      reinterpret_cast<uint4*>(out.data_ptr()), nbytes / 16, reinterpret_cast<char*>(host_ptr), cap, rank,
++      reinterpret_cast<unsigned*>(seq.data_ptr()));
++}
++"""
++CPP_SRC = ("void hostar(torch::Tensor inp, torch::Tensor out, int64_t host_ptr, int64_t cap, int64_t rank, "
++           "torch::Tensor seq, int64_t blocks, int64_t threads);\n"
++           "void hostll(torch::Tensor inp, torch::Tensor out, int64_t ll_ptr, int64_t llcap, int64_t rank, "
++           "torch::Tensor seq, int64_t blocks, int64_t threads);\n"
++           "void hostag(torch::Tensor inp, torch::Tensor out, int64_t host_ptr, int64_t cap, int64_t rank, "
++           "torch::Tensor seq, int64_t blocks, int64_t threads);")
++
++MAXB = 256
++FLAG_BYTES = 2 * MAXB * 128
++_ext = None
++
++
++def ext():
++    """Build (first time, ~1 min) or load the extension from <HOSTAR_BUILD_DIR or this dir>/."""
++    global _ext
++    if _ext is None:
++        build_dir = os.environ.get("HOSTAR_BUILD_DIR") or os.path.join(
++            os.path.dirname(os.path.abspath(__file__)), "build"
++        )
++        os.makedirs(build_dir, exist_ok=True)
++        _ext = load_inline("hostar_ll_ext", CPP_SRC, cuda_sources=CUDA_SRC, functions=["hostar", "hostag", "hostll"],
++                           extra_cuda_cflags=["-O3", "-gencode=arch=compute_86,code=sm_86"],
++                           build_directory=build_dir)
++    return _ext
++
++
++# [hostll] all-reduces of <= LL_MAX bytes take the LL path (0 = off). Its region: 4 slots of 2 * LL_MAX bytes.
++LL_MAX = int(os.environ.get("HOSTAR_LL_MAX_BYTES", "0"))
++LL_THREADS = int(os.environ.get("HOSTAR_LL_THREADS", "256"))
++LL_BLOCKS = int(os.environ.get("HOSTAR_LL_BLOCKS", "0"))  # 0 = same as the raw path's blocks
++
++
++def shm_size(cap: int) -> int:
++    size = FLAG_BYTES + 4 * cap + 4 * 2 * LL_MAX
++    return (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
++
++
++def create_shm(name: str, cap: int) -> None:
++    """Create (zeroed) the shared host buffer; call once, before either rank constructs HostAllReduce."""
++    with open(f"/dev/shm/{name}", "wb") as f:
++        f.truncate(shm_size(cap))
++
++
++class HostAllReduce:
++    """Both ranks construct this with the same shm name, after create_shm()."""
++
++    def __init__(self, name: str, rank: int, cap: int, device: torch.device, blocks: int = 4,
++                 threads: int = 256):
++        self.rank, self.cap, self.blocks, self.threads = rank, cap, blocks, threads
++        size = shm_size(cap)
++        fd = os.open(f"/dev/shm/{name}", os.O_RDWR)
++        self.mm = mmap.mmap(fd, size)
++        os.close(fd)
++        self.ptr = ctypes.addressof(ctypes.c_char.from_buffer(self.mm))
++        rt = torch.cuda.cudart()
++        err = rt.cudaHostRegister(self.ptr, size, 2 | 1)  # cudaHostRegisterMapped | Portable
++        assert int(err) == 0, f"cudaHostRegister failed: {err}"
++        # with UVA (64-bit Linux) a registered host address is also its device address
++        self.dptr = self.ptr
++        self.seq = torch.zeros(MAXB, dtype=torch.int32, device=device)
++        # The LL path keeps its own per-CTA counters. Sharing `seq` with the raw path (which launches a different
++        # number of CTAs) let LL CTAs drift to different double-buffer parities; two back-to-back LL calls of
++        # different sizes could then reuse a word's slot while the peer was still polling it (a hang). With its
++        # own counters and a fixed CTA count every LL CTA has the same parity in every call.
++        self.ll_seq = torch.zeros(MAXB, dtype=torch.int32, device=device)
++        self.ll_max = min(LL_MAX, cap)
++        self.ll_ptr = self.dptr + FLAG_BYTES + 4 * cap
++        self.ll_blocks = LL_BLOCKS or blocks
++        ext()
++
++    def eligible(self, x: torch.Tensor) -> bool:
++        nbytes = x.numel() * x.element_size()
++        return (x.is_cuda and x.is_contiguous()
++                and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
++                and nbytes % 16 == 0 and 0 < nbytes <= self.cap)
++
++    def all_reduce(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
++        if out is None:
++            out = torch.empty_like(x)
++        if x.numel() * x.element_size() <= self.ll_max:
++            ext().hostll(x, out, self.ll_ptr, 2 * LL_MAX, self.rank, self.ll_seq, self.ll_blocks, LL_THREADS)
++        else:
++            ext().hostar(x, out, self.dptr, self.cap, self.rank, self.seq, self.blocks, self.threads)
++        return out
++
++    def eligible_gather(self, x: torch.Tensor) -> bool:
++        nbytes = x.numel() * x.element_size()
++        return x.is_cuda and x.is_contiguous() and nbytes % 16 == 0 and 0 < nbytes <= self.cap
++
++    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
++        """Returns [rank0 x; rank1 x] stacked along dim 0 (NCCL all_gather layout)."""
++        out = torch.empty((2 * x.shape[0],) + tuple(x.shape[1:]), dtype=x.dtype, device=x.device)
++        ext().hostag(x, out, self.dptr, self.cap, self.rank, self.seq, self.blocks, self.threads)
++        return out
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+index da61d1d..c5c3b52 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -12,7 +12,6 @@ import inspect
+ import os
+ 
+ import torch
+-import torch.nn.functional as F
+ from torch import nn
+ from transformers import PreTrainedConfig
+ 
+@@ -55,14 +54,17 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+     MAX_NUM_LOGITS,
+     gdn_decode_prep,
+ )
++from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton import (
++    fused_recurrent_gdp_decode,
++)
+ from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
+     bounded_log_decay,
++    gdp_gates,
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+ from vllm.platforms import current_platform
+ from vllm.third_party.flash_linear_attention.ops import (
+     chunk_gated_delta_rule,
+-    fused_recurrent_gated_delta_rule,
+ )
+ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+     _LAYER_NORM_FWD_KERNEL,
+@@ -485,30 +487,18 @@ def gated_delta_net_decode(
+             accepted token. None starts from column 0.
+ 
+     """
+-    num_householder = k.shape[2]
+-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
+-    # The recurrent kernel stores the state after every step, at the step's index:
+-    # repeat each token's slot over its Householder steps so that the slot ends
+-    # with the state after the token's last update.
+-    output, _ = fused_recurrent_gated_delta_rule(
++    return fused_recurrent_gdp_decode(
+         q=q,
+         k=k,
+         v=v,
++        ssm_state=ssm_state,
++        state_indices=state_indices,
++        query_start_loc=query_start_loc,
++        num_accepted_tokens=num_accepted_tokens,
+         g=g,
+         beta=beta,
+-        initial_state=ssm_state,
+-        inplace_final_state=True,
+-        cu_seqlens=query_start_loc * num_householder,
+-        ssm_state_indices=state_indices.repeat_interleave(num_householder, dim=1),
+-        # In steps: the last Householder step of the last accepted token.
+-        num_accepted_tokens=(
+-            None
+-            if num_accepted_tokens is None
+-            else num_accepted_tokens * num_householder
+-        ),
+         use_qk_l2norm_in_kernel=True,
+     )
+-    return output[0].unflatten(0, (-1, num_householder))[:, -1]
+ 
+ 
+ def cake_window_slots(
+@@ -574,7 +564,7 @@ def gated_delta_net_decode_fp32_state(
+ ) -> None:
+     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
+     Gated DeltaProduct kernel, which applies each token's updates without
+-    expanding them into steps and computes the log decay (as `compute_log_decay`
++    expanding them into steps and computes the log decay (as `gdp_gates`
+     does, lower bound included) and the beta sigmoid itself, in float32.
+ 
+     Args:
+@@ -582,7 +572,7 @@ def gated_delta_net_decode_fp32_state(
+         k: [tokens, heads, num_householder, key_dim].
+         v: [tokens, heads, num_householder, value_dim]: the kernel needs as many
+             value heads as query/key heads.
+-        decay: [tokens, heads] decay logits, as for `compute_log_decay`.
++        decay: [tokens, heads] decay logits, as for `gdp_gates`.
+         beta_logits: [tokens, heads, num_householder] pre-sigmoid strengths.
+         a_log: [heads] log decay base parameter.
+         dt_bias: [heads] decay bias parameter.
+@@ -669,18 +659,6 @@ def _warmup_prefill_shapes(
+     return shapes
+ 
+ 
+-def compute_log_decay(
+-    a_log: torch.Tensor,
+-    decay: torch.Tensor,
+-    dt_bias: torch.Tensor,
+-    lower_bound: float | None,
+-) -> torch.Tensor:
+-    log_decay = -a_log.float().exp() * F.softplus(decay.float() + dt_bias)
+-    if lower_bound is not None:
+-        log_decay = log_decay.clamp_min(lower_bound)
+-    return log_decay
+-
+-
+ class MistralGDPAttention(GatedDeltaNetAttention):
+     """Gated DeltaNet with Householder products (Gated DeltaProduct)."""
+ 
+@@ -931,9 +909,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+         self, decay: torch.Tensor, beta_logits: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """The log decays and update strengths of the FLA and cuDNN kernels."""
+-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
+         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
+-        return g, beta_logits.float().sigmoid()
++        return gdp_gates(
++            self.A_log, decay, self.dt_bias, beta_logits, self.decay_lower_bound
++        )
+ 
+     def _split_qkv(
+         self, mixed_qkv: torch.Tensor
+@@ -1379,19 +1358,21 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+                 window_slots,
+             )
+             return
+-        g, beta = self._gates(decay, beta_logits)
+-        output.copy_(
+-            gated_delta_net_decode(
+-                q,
+-                k,
+-                v,
+-                g,
+-                beta,
+-                ssm_state,
+-                state_indices,
+-                query_start_loc,
+-                num_accepted_tokens,
+-            )
++        fused_recurrent_gdp_decode(
++            q=q,
++            k=k,
++            v=v,
++            ssm_state=ssm_state,
++            state_indices=state_indices,
++            query_start_loc=query_start_loc,
++            num_accepted_tokens=num_accepted_tokens,
++            decay=decay,
++            beta_logits=beta_logits,
++            a_log=self.A_log,
++            dt_bias=self.dt_bias,
++            decay_lower_bound=self.decay_lower_bound,
++            out=output,
++            use_qk_l2norm_in_kernel=True,
+         )
+ 
+     def _forward_non_spec(
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
+new file mode 100644
+index 0000000..1d34a0e
+--- /dev/null
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
+@@ -0,0 +1,351 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fused Triton decode/verify kernel for Gated DeltaProduct (GDP)."""
++
++from __future__ import annotations
++
++import functools
++import math
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@functools.lru_cache(maxsize=8)
++def _device_sm_count(device_index: int) -> int:
++    """Cache SM count per CUDA device to avoid property lookups in hot paths."""
++    if not torch.cuda.is_available():
++        return 0
++    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
++
++
++def _select_gdp_decode_config(
++    v_dim: int,
++    num_seqs: int,
++    hv: int,
++    sm_count: int = 0,
++) -> tuple[int, int, int]:
++    """Select (BV, num_warps, num_stages) without runtime autotune state copies."""
++    if v_dim < 16:
++        return 16, 1, 2
++    if num_seqs * hv > 256 and v_dim >= 32:
++        return 32, 2, 2
++    # On high-SM GPUs (e.g. SM80/SM90/SM100/SM120), BV=16 can leave SMs idle at
++    # small decode batch sizes; BV=8 doubles block count and shrinks state regs.
++    if (
++        sm_count > 0
++        and v_dim >= 64
++        and v_dim % 8 == 0
++        and num_seqs * hv * (v_dim // 16) < sm_count
++    ):
++        return 8, 1, 2
++    return 16, 1, 2
++
++
++@triton.heuristics(
++    {
++        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
++        "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
++    }
++)
++@triton.jit(do_not_specialize=["N", "T_max", "decay_lower_bound", "scale"])
++def fused_recurrent_gdp_decode_kernel(
++    q,
++    k,
++    v,
++    decay_or_g,
++    beta_or_logits,
++    a_log,
++    dt_bias,
++    o,
++    ssm_state,
++    cu_seqlens,
++    ssm_state_indices,
++    num_accepted_tokens,
++    scale,
++    decay_lower_bound,
++    N: tl.int64,
++    T_max: tl.int64,
++    stride_q_tok: tl.int64,
++    stride_q_h: tl.int64,
++    stride_k_tok: tl.int64,
++    stride_k_h: tl.int64,
++    stride_k_u: tl.int64,
++    stride_v_tok: tl.int64,
++    stride_v_hv: tl.int64,
++    stride_v_u: tl.int64,
++    stride_g_tok: tl.int64,
++    stride_g_hv: tl.int64,
++    stride_b_tok: tl.int64,
++    stride_b_hv: tl.int64,
++    stride_b_u: tl.int64,
++    stride_o_tok: tl.int64,
++    stride_o_hv: tl.int64,
++    stride_state_slot: tl.int64,
++    stride_state_hv: tl.int64,
++    stride_state_v: tl.int64,
++    stride_si_seq: tl.int64,
++    stride_si_tok: tl.int64,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    NUM_HOUSEHOLDER: tl.constexpr,
++    FUSE_GATES: tl.constexpr,
++    HAS_DECAY_LOWER_BOUND: tl.constexpr,
++    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++    IS_SPEC_DECODING: tl.constexpr,
++) -> None:
++    i_v = tl.program_id(0).to(tl.int64)
++    i_nh = tl.program_id(1).to(tl.int64)
++    i_n = i_nh // HV
++    i_hv = i_nh % HV
++    i_h = i_hv // (HV // H)
++
++    if IS_VARLEN:
++        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
++        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
++        seq_len = eos - bos
++    else:
++        bos = i_n * T_max
++        seq_len = T_max
++
++    if seq_len <= 0:
++        return
++
++    i_read = (
++        (tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1) if IS_SPEC_DECODING else 0
++    )
++    if i_read < 0:
++        return
++    init_slot = tl.load(
++        ssm_state_indices + i_n * stride_si_seq + i_read * stride_si_tok
++    ).to(tl.int64)
++    if init_slot <= 0:
++        return
++
++    o_k = tl.arange(0, BK)
++    o_v = i_v * BV + tl.arange(0, BV)
++    mask_k = o_k < K
++    mask_v = o_v < V
++    mask_h = mask_v[:, None] & mask_k[None, :]
++
++    state_base = (
++        ssm_state
++        + i_hv * stride_state_hv
++        + o_v[:, None] * stride_state_v
++        + o_k[None, :]
++    )
++    b_h = tl.load(
++        state_base + init_slot * stride_state_slot, mask=mask_h, other=0.0
++    ).to(tl.float32)
++
++    if FUSE_GATES:
++        a_exp = tl.exp(tl.load(a_log + i_hv).to(tl.float32))
++        dt_b = tl.load(dt_bias + i_hv).to(tl.float32)
++
++    for i_t in range(0, seq_len):
++        tok = bos + i_t
++
++        if FUSE_GATES:
++            raw_dec = tl.load(decay_or_g + tok * stride_g_tok + i_hv * stride_g_hv).to(
++                tl.float32
++            )
++            x = raw_dec + dt_b
++            softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
++            log_decay = -a_exp * softplus
++            if HAS_DECAY_LOWER_BOUND:
++                log_decay = tl.maximum(log_decay, decay_lower_bound)
++        else:
++            log_decay = tl.load(
++                decay_or_g + tok * stride_g_tok + i_hv * stride_g_hv
++            ).to(tl.float32)
++        b_h *= tl.exp(log_decay)
++
++        k_tok_base = k + tok * stride_k_tok + i_h * stride_k_h + o_k
++        v_tok_base = v + tok * stride_v_tok + i_hv * stride_v_hv + o_v
++        b_tok_base = beta_or_logits + tok * stride_b_tok + i_hv * stride_b_hv
++        for u in tl.static_range(NUM_HOUSEHOLDER):
++            b_k = tl.load(k_tok_base + u * stride_k_u, mask=mask_k, other=0.0).to(
++                tl.float32
++            )
++            if USE_QK_L2NORM_IN_KERNEL:
++                b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
++            b_v = tl.load(v_tok_base + u * stride_v_u, mask=mask_v, other=0.0).to(
++                tl.float32
++            )
++            b_beta = tl.load(b_tok_base + u * stride_b_u).to(tl.float32)
++            if FUSE_GATES:
++                b_beta = tl.sigmoid(b_beta)
++            b_delta = (b_v - tl.sum(b_h * b_k[None, :], axis=1)) * b_beta
++            b_h += b_delta[:, None] * b_k[None, :]
++
++        b_q = tl.load(
++            q + tok * stride_q_tok + i_h * stride_q_h + o_k, mask=mask_k, other=0.0
++        ).to(tl.float32)
++        if USE_QK_L2NORM_IN_KERNEL:
++            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
++        b_q *= scale
++        b_o = tl.sum(b_h * b_q[None, :], axis=1)
++        tl.store(
++            o + tok * stride_o_tok + i_hv * stride_o_hv + o_v,
++            b_o.to(o.dtype.element_ty),
++            mask=mask_v,
++        )
++
++        dst_slot = tl.load(
++            ssm_state_indices + i_n * stride_si_seq + i_t * stride_si_tok
++        ).to(tl.int64)
++        if dst_slot > 0:
++            tl.store(
++                state_base + dst_slot * stride_state_slot,
++                b_h.to(ssm_state.dtype.element_ty),
++                mask=mask_h,
++            )
++
++
++def fused_recurrent_gdp_decode(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    ssm_state: torch.Tensor,
++    state_indices: torch.Tensor,
++    query_start_loc: torch.Tensor | None = None,
++    num_accepted_tokens: torch.Tensor | None = None,
++    *,
++    g: torch.Tensor | None = None,
++    beta: torch.Tensor | None = None,
++    decay: torch.Tensor | None = None,
++    beta_logits: torch.Tensor | None = None,
++    a_log: torch.Tensor | None = None,
++    dt_bias: torch.Tensor | None = None,
++    decay_lower_bound: float | None = None,
++    out: torch.Tensor | None = None,
++    scale: float | None = None,
++    use_qk_l2norm_in_kernel: bool = True,
++) -> torch.Tensor:
++    """Run Gated DeltaProduct decode in-register across Householder steps."""
++    fuse_gates = decay is not None
++    if fuse_gates:
++        assert (
++            g is None
++            and beta is None
++            and beta_logits is not None
++            and a_log is not None
++            and dt_bias is not None
++        ), "Fused gate mode requires decay, beta_logits, a_log, and dt_bias"
++        decay_or_g = decay
++        beta_or_logits = beta_logits
++    else:
++        assert (
++            g is not None and beta is not None and decay is None and beta_logits is None
++        ), "Pass either (g, beta) or (decay, beta_logits, a_log, dt_bias)"
++        decay_or_g = g
++        beta_or_logits = beta
++        a_log = q
++        dt_bias = q
++
++    assert q.ndim == 3 and k.ndim == 4 and v.ndim == 4
++    total_tokens, h_qk, k_dim = q.shape
++    num_householder = k.shape[2]
++    hv = v.shape[1]
++    v_dim = v.shape[3]
++    assert k.shape == (total_tokens, h_qk, num_householder, k_dim)
++    assert v.shape == (total_tokens, hv, num_householder, v_dim)
++    assert hv % h_qk == 0
++    assert ssm_state.ndim == 4 and ssm_state.shape[1:] == (hv, v_dim, k_dim)
++    assert (
++        ssm_state.stride(-1) == 1
++        and q.stride(-1) == 1
++        and k.stride(-1) == 1
++        and v.stride(-1) == 1
++    )
++
++    if out is None:
++        out = torch.empty((total_tokens, hv, v_dim), dtype=q.dtype, device=q.device)
++    else:
++        assert out.shape == (total_tokens, hv, v_dim) and out.stride(-1) == 1
++
++    if total_tokens == 0:
++        return out
++
++    if state_indices.ndim == 1:
++        num_seqs = state_indices.shape[0]
++        stride_si_seq, stride_si_tok = state_indices.stride(0), 1
++    else:
++        num_seqs = state_indices.shape[0]
++        stride_si_seq, stride_si_tok = state_indices.stride()
++
++    if query_start_loc is None:
++        assert total_tokens % num_seqs == 0
++        t_max = total_tokens // num_seqs
++    else:
++        assert query_start_loc.shape[0] == num_seqs + 1
++        t_max = total_tokens
++
++    bk = triton.next_power_of_2(k_dim)
++    assert bk <= 256, f"Expected k_dim <= 256, got {k_dim}"
++    if scale is None:
++        scale = 1.0 / math.sqrt(k_dim)
++
++    has_lb = fuse_gates and (decay_lower_bound is not None)
++    lb_val = float(decay_lower_bound) if has_lb else 0.0
++
++    sm_count = _device_sm_count(q.device.index or 0) if q.is_cuda else 0
++    bv, num_warps, num_stages = _select_gdp_decode_config(v_dim, num_seqs, hv, sm_count)
++    grid = (triton.cdiv(v_dim, bv), num_seqs * hv)
++    fused_recurrent_gdp_decode_kernel[grid](
++        q=q,
++        k=k,
++        v=v,
++        decay_or_g=decay_or_g,
++        beta_or_logits=beta_or_logits,
++        a_log=a_log,
++        dt_bias=dt_bias,
++        o=out,
++        ssm_state=ssm_state,
++        cu_seqlens=query_start_loc,
++        ssm_state_indices=state_indices,
++        num_accepted_tokens=num_accepted_tokens,
++        scale=scale,
++        decay_lower_bound=lb_val,
++        N=num_seqs,
++        T_max=t_max,
++        stride_q_tok=q.stride(0),
++        stride_q_h=q.stride(1),
++        stride_k_tok=k.stride(0),
++        stride_k_h=k.stride(1),
++        stride_k_u=k.stride(2),
++        stride_v_tok=v.stride(0),
++        stride_v_hv=v.stride(1),
++        stride_v_u=v.stride(2),
++        stride_g_tok=decay_or_g.stride(0),
++        stride_g_hv=decay_or_g.stride(1),
++        stride_b_tok=beta_or_logits.stride(0),
++        stride_b_hv=beta_or_logits.stride(1),
++        stride_b_u=beta_or_logits.stride(2),
++        stride_o_tok=out.stride(0),
++        stride_o_hv=out.stride(1),
++        stride_state_slot=ssm_state.stride(0),
++        stride_state_hv=ssm_state.stride(1),
++        stride_state_v=ssm_state.stride(2),
++        stride_si_seq=stride_si_seq,
++        stride_si_tok=stride_si_tok,
++        H=h_qk,
++        HV=hv,
++        K=k_dim,
++        V=v_dim,
++        BK=bk,
++        BV=bv,
++        NUM_HOUSEHOLDER=num_householder,
++        FUSE_GATES=fuse_gates,
++        HAS_DECAY_LOWER_BOUND=has_lb,
++        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
++    return out
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py
+index d0dad2e..dc21eaf 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_log_decay.py
+@@ -78,3 +78,86 @@ def bounded_log_decay(
+         block_size,
+     )
+     return output
++
++
++@triton.jit
++def _gates_kernel(
++    decay_ptr: tl.tensor,
++    beta_logits_ptr: tl.tensor,
++    a_log_ptr: tl.tensor,
++    dt_bias_ptr: tl.tensor,
++    log_decay_ptr: tl.tensor,
++    beta_ptr: tl.tensor,
++    decay_token_stride: tl.tensor,
++    beta_token_stride: tl.tensor,
++    lower_bound: tl.tensor,
++    heads: tl.constexpr,
++    betas: tl.constexpr,
++    block_heads: tl.constexpr,
++    block_betas: tl.constexpr,
++) -> None:
++    token = tl.program_id(0)
++    head = tl.arange(0, block_heads)
++    mask = head < heads
++    decay = tl.load(decay_ptr + token * decay_token_stride + head, mask=mask)
++    a_log = tl.load(a_log_ptr + head, mask=mask)
++    dt_bias = tl.load(dt_bias_ptr + head, mask=mask)
++    x = decay.to(tl.float32) + dt_bias.to(tl.float32)
++    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
++    log_decay = tl.maximum(-tl.exp(a_log.to(tl.float32)) * softplus, lower_bound)
++    tl.store(log_decay_ptr + token * heads + head, log_decay, mask=mask)
++    beta = tl.arange(0, block_betas)
++    mask = beta < betas
++    logits = tl.load(beta_logits_ptr + token * beta_token_stride + beta, mask=mask)
++    tl.store(
++        beta_ptr + token * betas + beta, tl.sigmoid(logits.to(tl.float32)), mask=mask
++    )
++
++
++def gdp_gates(
++    a_log: torch.Tensor,
++    decay: torch.Tensor,
++    dt_bias: torch.Tensor,
++    beta_logits: torch.Tensor,
++    lower_bound: float | None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """The float32 log decays and update strengths of the FLA kernels, in one
++    kernel instead of one per op.
++
++    Args:
++        a_log: [heads] log decay base parameter.
++        decay: [tokens, heads] decay logits; tokens may be strided.
++        dt_bias: [heads] decay bias parameter.
++        beta_logits: [tokens, heads, num_householder] update logits; tokens may
++            be strided.
++        lower_bound: optional minimum log decay clamp.
++
++    Returns:
++        `-exp(a_log) * softplus(decay + dt_bias)`, clamped to `lower_bound`, and
++        `sigmoid(beta_logits)`, both in float32 and contiguous.
++
++    """
++    tokens, heads = decay.shape
++    flat_logits = beta_logits.flatten(1)
++    assert decay.stride(1) == 1 and flat_logits.stride(1) == 1, (
++        f"Expected contiguous heads, got {decay.stride()=} {beta_logits.stride()=}"
++    )
++    log_decay = decay.new_empty(decay.shape, dtype=torch.float32)
++    beta = beta_logits.new_empty(beta_logits.shape, dtype=torch.float32)
++    if tokens:
++        _gates_kernel[(tokens,)](
++            decay,
++            flat_logits,
++            a_log,
++            dt_bias,
++            log_decay,
++            beta,
++            decay.stride(0),
++            flat_logits.stride(0),
++            float("-inf") if lower_bound is None else lower_bound,
++            heads,
++            flat_logits.shape[1],
++            triton.next_power_of_2(heads),
++            triton.next_power_of_2(flat_logits.shape[1]),
++        )
++    return log_decay, beta
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index 526b95a..91b21e2 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -175,7 +175,9 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
+         else:
+             normed_attn, residual = self.input_layernorm(hidden_states, residual)
+ 
+-        shortcut_in = residual if self.has_shortcut else None
++        # The shortcut reads the pre-attention residual, which
++        # post_attention_layernorm may update in place.
++        shortcut_in = residual.clone() if self.has_shortcut else None
+         attn_out = self.self_attn(normed_attn)
+         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
+ 
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+index 9359159..70d0e47 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -284,6 +284,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++        self.supports_draft_decode_metadata_update = self.dcp_size == 1
+         self.token_to_req_buffer = torch.empty(
+             vllm_config.scheduler_config.max_num_batched_tokens,
+             dtype=torch.int32,
+@@ -425,6 +426,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
+             metadata, block_table=blk_table, slot_mapping=slot_mapping, prefill=prefill
+         )
+ 
++    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
++        """Decode metadata reads GPU tensors updated in place across draft steps."""
++        return
++
+ 
+ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
+     supports_dcp: bool = True
+diff --git a/vllm/parser/engine/streaming_parser_engine.py b/vllm/parser/engine/streaming_parser_engine.py
+index c697028..823c326 100644
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Sequence
+ from dataclasses import dataclass
++from functools import lru_cache
+ 
+ from vllm.parser.engine.events import EventType, SemanticEvent
+ from vllm.parser.engine.incremental_lexer import (
+@@ -37,18 +38,22 @@ class _DropInfo:
+     extra_token_ids: dict[int, str]
+ 
+ 
++@dataclass(frozen=True, eq=False)
++class _ConfigKey:
++    config: ParserEngineConfig
++
++    def __hash__(self):
++        return id(self.config)
++
++    def __eq__(self, other):
++        return isinstance(other, _ConfigKey) and self.config is other.config
++
++
++@lru_cache(maxsize=16)
+ def _build_drop_info(
+-    config: ParserEngineConfig,
+-    tokenizer,
++    key: _ConfigKey, special_tokens: tuple[str, ...], special_ids: tuple[int, ...]
+ ) -> _DropInfo | None:
+-    try:
+-        special_tokens: list[str] = list(tokenizer.all_special_tokens)
+-        special_ids: list[int] = list(tokenizer.all_special_ids)
+-    except (AttributeError, NotImplementedError):
+-        return None
+-
+-    if not special_tokens:
+-        return None
++    config = key.config
+ 
+     configured_texts = (
+         set(config.token_id_terminals.values())
+@@ -87,6 +92,18 @@ def _build_drop_info(
+     )
+ 
+ 
++def _get_drop_info(
++    config: ParserEngineConfig,
++    tokenizer,
++) -> _DropInfo | None:
++    try:
++        tokens = tuple(tokenizer.all_special_tokens)
++        ids = tuple(tokenizer.all_special_ids)
++    except (AttributeError, NotImplementedError):
++        return None
++    return _build_drop_info(_ConfigKey(config), tokens, ids) if tokens else None
++
++
+ class StreamingParserEngine:
+     """Consumes `(delta_text, delta_token_ids)` pairs and produces a
+     stream of `SemanticEvent` instances.
+@@ -131,7 +148,7 @@ class StreamingParserEngine:
+ 
+         drop_info: _DropInfo | None = None
+         if tokenizer is not None:
+-            drop_info = _build_drop_info(config, tokenizer)
++            drop_info = _get_drop_info(config, tokenizer)
+ 
+         lexer_shape = config.lexer_shape
+         if drop_info is not None:

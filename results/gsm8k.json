@@ -1,0 +1,63 @@
+{
+ "what": "vLLM's gsm8k_eval.py, all 1,319 questions, 5-shot, chat endpoint, reasoning effort high, seed 1. min_p was not sent: the server default, 0.005, applied. The three 4-bit runs are on OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored; the 8-bit ones on the official weights, four days earlier, with seeds 1 to 3, TP2xPP2 and MTP 3.",
+ "64 slots, 64 at once, 4-bit KV": {
+  "accuracy": 0.9704321455648218,
+  "invalid_rate": 0.001516300227445034,
+  "latency": 312.85391030600294,
+  "total_output_tokens": 551769,
+  "tokens_per_second": 1763.6634282765199,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ },
+ "128 slots, 128 at once, 4-bit KV, before the packed sums and the gathered prefill (8 blocks per exchange)": {
+  "accuracy": 0.9704321455648218,
+  "invalid_rate": 0.002274450341167551,
+  "latency": 297.27061943602166,
+  "total_output_tokens": 557950,
+  "tokens_per_second": 1876.9093328447198,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ },
+ "this recipe, 128 at once (build before the last small fixes to patch 03)": {
+  "accuracy": 0.9742228961334344,
+  "invalid_rate": 0.0037907505686125853,
+  "latency": 258.74372446601046,
+  "total_output_tokens": 560421,
+  "tokens_per_second": 2165.9307917770157,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ },
+ "8-bit KV, earlier version, seed 1": {
+  "accuracy": 0.9719484457922669,
+  "invalid_rate": 0.002274450341167551,
+  "latency": 1138.4629561610054,
+  "total_output_tokens": 537108,
+  "tokens_per_second": 471.7834665531623,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ },
+ "8-bit KV, earlier version, seed 2": {
+  "accuracy": 0.9727065959059894,
+  "invalid_rate": 0.001516300227445034,
+  "latency": 1153.181896966009,
+  "total_output_tokens": 540594,
+  "tokens_per_second": 468.7846743191933,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ },
+ "8-bit KV, earlier version, seed 3": {
+  "accuracy": 0.9734647460197119,
+  "invalid_rate": 0.001516300227445034,
+  "latency": 1148.22552966699,
+  "total_output_tokens": 547916,
+  "tokens_per_second": 477.18500054506484,
+  "num_questions": 1319,
+  "num_shots": 5,
+  "max_tokens": 4096
+ }
+}

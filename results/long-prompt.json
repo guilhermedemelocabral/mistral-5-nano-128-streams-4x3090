@@ -1,0 +1,9 @@
+{
+ "what": "one prompt with a needle, 96 other requests running beside it for about 95 s of its reading, then a second turn",
+ "prompt_tokens": 939027,
+ "first_token_s": 264.758,
+ "prefill_tok_s": 3547,
+ "needle_found": true,
+ "second_turn_first_token_s": 1.128,
+ "decode_tok_s_at_that_context": 142.1
+}

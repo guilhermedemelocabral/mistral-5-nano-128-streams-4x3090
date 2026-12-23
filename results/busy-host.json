@@ -1,0 +1,83 @@
+{
+ "what": "This recipe earlier the same night, when another job on the host took about 43 hardware threads by the end of the second 128-client run and 29 to 43 during the long prompts. The first two closed-loop runs had a calm host.",
+ "closed_loop": [
+  {
+   "clients": 128,
+   "warmup_s": 45.0,
+   "window_s": 90.4,
+   "total_tok_s": 2141,
+   "prompt_tok_s": 704,
+   "requests_finished": 287,
+   "running": 127.6,
+   "per_request_tok_s": 16.8,
+   "interval_ms": 50.21,
+   "first_token_ms_median": 194,
+   "first_token_ms_worst": 1264,
+   "preemptions": 0.0,
+   "kv_cache_peak": 0.1681,
+   "errors": 0
+  },
+  {
+   "clients": 64,
+   "warmup_s": 45.0,
+   "window_s": 90.1,
+   "total_tok_s": 1752,
+   "prompt_tok_s": 571,
+   "requests_finished": 234,
+   "running": 63.8,
+   "per_request_tok_s": 27.5,
+   "interval_ms": 31.97,
+   "first_token_ms_median": 130,
+   "first_token_ms_worst": 500,
+   "preemptions": 0.0,
+   "kv_cache_peak": 0.0851,
+   "errors": 0
+  },
+  {
+   "clients": 128,
+   "warmup_s": 45.0,
+   "window_s": 90.4,
+   "total_tok_s": 1997,
+   "prompt_tok_s": 645,
+   "requests_finished": 268,
+   "running": 127.5,
+   "per_request_tok_s": 15.7,
+   "interval_ms": 53.05,
+   "first_token_ms_median": 232,
+   "first_token_ms_worst": 1456,
+   "preemptions": 0.0,
+   "kv_cache_peak": 0.1681,
+   "errors": 0
+  }
+ ],
+ "long_prompts": {
+  "one_prompt_alone": [
+   {
+    "prompt_tokens": 17011,
+    "seconds": 3.77,
+    "tok_s": 4509
+   },
+   {
+    "prompt_tokens": 17011,
+    "seconds": 3.62,
+    "tok_s": 4702
+   },
+   {
+    "prompt_tokens": 17011,
+    "seconds": 3.63,
+    "tok_s": 4684
+   }
+  ],
+  "clients": 64,
+  "words_per_prompt": 5000,
+  "answer_tokens": 400,
+  "window_s": 45.5,
+  "prompt_tok_s": 3870,
+  "answer_tok_s": 33,
+  "running": 34.5,
+  "waiting": 29.5,
+  "first_token_s_median": 44.9,
+  "preemptions": 0.0,
+  "errors": 0
+ }
+}

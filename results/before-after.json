@@ -1,0 +1,240 @@
+{
+ "what": "The same host, weights, settings and night with PLAIN=1 (no packed sums, no gathered prefill, exchanges of up to 1 MiB) and as shipped. The same run name means the same requests in the same order. Between the two the fork was reinstalled with a fix to patch 03 that only acts when MTP is on (decode_query_len), which this recipe does not use. Every window waited for the host to be calm and was dropped and repeated if other jobs used more than 8 hardware threads on average; none had to be repeated (other_jobs_cores_mean is what they used, in threads).",
+ "same_requests": [
+  true,
+  true,
+  true,
+  true,
+  true
+ ],
+ "PLAIN=1": {
+  "decode_only": {
+   "running": 128,
+   "tok_s": 2620,
+   "step_ms": 48.85,
+   "other_jobs_cores_mean": 1.0,
+   "run": "calmo-gera-x0"
+  },
+  "closed_loop": [
+   {
+    "clients": 128,
+    "warmup_s": 45.0,
+    "window_s": 90.2,
+    "total_tok_s": 1973,
+    "prompt_tok_s": 642,
+    "requests_finished": 267,
+    "running": 127.7,
+    "per_request_tok_s": 15.5,
+    "interval_ms": 52.81,
+    "first_token_ms_median": 220,
+    "first_token_ms_worst": 666,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.1682,
+    "errors": 0,
+    "other_jobs_cores_mean": 0.7,
+    "run": "calmo-a128-x0"
+   },
+   {
+    "clients": 64,
+    "warmup_s": 45.0,
+    "window_s": 90.1,
+    "total_tok_s": 1727,
+    "prompt_tok_s": 590,
+    "requests_finished": 237,
+    "running": 63.8,
+    "per_request_tok_s": 27.1,
+    "interval_ms": 30.73,
+    "first_token_ms_median": 132,
+    "first_token_ms_worst": 616,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.0852,
+    "errors": 0,
+    "other_jobs_cores_mean": 1.1,
+    "run": "calmo-b64-x0"
+   },
+   {
+    "clients": 128,
+    "warmup_s": 45.0,
+    "window_s": 90.4,
+    "total_tok_s": 1934,
+    "prompt_tok_s": 683,
+    "requests_finished": 267,
+    "running": 127.5,
+    "per_request_tok_s": 15.2,
+    "interval_ms": 53.0,
+    "first_token_ms_median": 222,
+    "first_token_ms_worst": 722,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.1682,
+    "errors": 0,
+    "other_jobs_cores_mean": 1.2,
+    "run": "calmo-c128-x0"
+   },
+   {
+    "clients": 64,
+    "warmup_s": 45.0,
+    "window_s": 90.1,
+    "total_tok_s": 1733,
+    "prompt_tok_s": 564,
+    "requests_finished": 229,
+    "running": 63.8,
+    "per_request_tok_s": 27.2,
+    "interval_ms": 30.8,
+    "first_token_ms_median": 136,
+    "first_token_ms_worst": 634,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.0841,
+    "errors": 0,
+    "other_jobs_cores_mean": 1.0,
+    "run": "calmo-d64-x0"
+   }
+  ],
+  "long_prompts": {
+   "one_prompt_alone": [
+    {
+     "prompt_tokens": 17011,
+     "seconds": 3.76,
+     "tok_s": 4524
+    },
+    {
+     "prompt_tokens": 17011,
+     "seconds": 3.72,
+     "tok_s": 4575
+    },
+    {
+     "prompt_tokens": 17011,
+     "seconds": 3.72,
+     "tok_s": 4573
+    }
+   ],
+   "clients": 64,
+   "words_per_prompt": 5000,
+   "answer_tokens": 400,
+   "window_s": 45.5,
+   "prompt_tok_s": 4653,
+   "answer_tok_s": 43,
+   "running": 39.6,
+   "waiting": 24.3,
+   "first_token_s_median": 42.7,
+   "preemptions": 0.0,
+   "errors": 0,
+   "other_jobs_cores_mean": 1.1,
+   "run": "calmo-longos-x0"
+  }
+ },
+ "as shipped": {
+  "decode_only": {
+   "running": 128,
+   "tok_s": 2748,
+   "step_ms": 46.59,
+   "other_jobs_cores_mean": 1.3,
+   "run": "calmo-gera-x0"
+  },
+  "closed_loop": [
+   {
+    "clients": 128,
+    "warmup_s": 45.0,
+    "window_s": 90.6,
+    "total_tok_s": 2161,
+    "prompt_tok_s": 686,
+    "requests_finished": 281,
+    "running": 127.6,
+    "per_request_tok_s": 16.9,
+    "interval_ms": 50.86,
+    "first_token_ms_median": 197,
+    "first_token_ms_worst": 582,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.1691,
+    "errors": 0,
+    "other_jobs_cores_mean": 0.8,
+    "run": "calmo-a128-x0"
+   },
+   {
+    "clients": 64,
+    "warmup_s": 45.0,
+    "window_s": 90.4,
+    "total_tok_s": 1754,
+    "prompt_tok_s": 614,
+    "requests_finished": 241,
+    "running": 63.8,
+    "per_request_tok_s": 27.5,
+    "interval_ms": 31.6,
+    "first_token_ms_median": 131,
+    "first_token_ms_worst": 528,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.084,
+    "errors": 0,
+    "other_jobs_cores_mean": 3.8,
+    "run": "calmo-b64-x0"
+   },
+   {
+    "clients": 128,
+    "warmup_s": 45.0,
+    "window_s": 90.3,
+    "total_tok_s": 2144,
+    "prompt_tok_s": 713,
+    "requests_finished": 283,
+    "running": 127.6,
+    "per_request_tok_s": 16.8,
+    "interval_ms": 51.07,
+    "first_token_ms_median": 195,
+    "first_token_ms_worst": 585,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.1681,
+    "errors": 0,
+    "other_jobs_cores_mean": 0.5,
+    "run": "calmo-c128-x0"
+   },
+   {
+    "clients": 64,
+    "warmup_s": 45.0,
+    "window_s": 90.3,
+    "total_tok_s": 1754,
+    "prompt_tok_s": 592,
+    "requests_finished": 239,
+    "running": 63.8,
+    "per_request_tok_s": 27.5,
+    "interval_ms": 31.87,
+    "first_token_ms_median": 132,
+    "first_token_ms_worst": 508,
+    "preemptions": 0.0,
+    "kv_cache_peak": 0.0851,
+    "errors": 0,
+    "other_jobs_cores_mean": 0.4,
+    "run": "calmo-d64-x0"
+   }
+  ],
+  "long_prompts": {
+   "one_prompt_alone": [
+    {
+     "prompt_tokens": 17011,
+     "seconds": 2.88,
+     "tok_s": 5901
+    },
+    {
+     "prompt_tokens": 17011,
+     "seconds": 2.85,
+     "tok_s": 5968
+    },
+    {
+     "prompt_tokens": 17011,
+     "seconds": 2.85,
+     "tok_s": 5966
+    }
+   ],
+   "clients": 64,
+   "words_per_prompt": 5000,
+   "answer_tokens": 400,
+   "window_s": 45.6,
+   "prompt_tok_s": 5856,
+   "answer_tok_s": 117,
+   "running": 48.8,
+   "waiting": 15.1,
+   "first_token_s_median": 32.5,
+   "preemptions": 0.0,
+   "errors": 0,
+   "other_jobs_cores_mean": 0.5,
+   "run": "calmo-longos-x0"
+  }
+ }
+}

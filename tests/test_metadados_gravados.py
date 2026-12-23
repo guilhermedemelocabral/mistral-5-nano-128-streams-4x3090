@@ -25,7 +25,7 @@ def lote(n):
     q = np.arange(n + 1, dtype=np.int32) * 2
     return N(num_reqs=n, num_tokens=2 * n, num_reqs_after_padding=n, num_tokens_after_padding=2 * n, query_start_loc_np=q, max_query_len=None, num_scheduled_tokens=np.full(n, 2),
              seq_lens_cpu_upper_bound=torch.full((n,), 9), is_prefilling_np=np.zeros(n, bool), prefill_runs_as_decode_np=None, num_draft_tokens_per_req=np.ones(n, np.int32), idx_mapping=torch.arange(n),
-             seq_lens=SEQ[:n], query_start_loc=INI[: n + 1], positions=POS[: 2 * n], dcp_local_seq_lens=None, prompt_lens=None, mamba_prefill_checkpoints=None, first_req=0)
+             seq_lens=SEQ[:n], query_start_loc=INI[: n + 1], positions=POS[: 2 * n], dcp_local_seq_lens=None, prompt_lens=None, mamba_prefill_checkpoints=None, first_req=0, state_seq_lens=None)
 
 
 SEQ, INI, POS = torch.zeros(8), torch.zeros(9), torch.zeros(16)

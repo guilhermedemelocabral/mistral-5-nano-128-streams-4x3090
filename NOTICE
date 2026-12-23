@@ -8,7 +8,8 @@ This repository contains or modifies work by others:
 
 - Mistral's vLLM fork, https://github.com/mistral/Mistral5-NemoChonk-Preview, commit
   16916ca8d880553d3fa46e40715654c1b6d2f2c3, and vLLM, https://github.com/vllm-project/vllm. Apache License 2.0.
-  The files in patches/ are modifications to that code and contain excerpts of it as diff context.
+  The files in patches/ are modifications to that code and contain excerpts of it as diff context. Patch 04 extends vLLM's dual
+  batch overlap to hybrid models, on the tensor-parallel schedule of vLLM pull request #63483 by benenzhu.
 
 - @tonyd2wild (https://github.com/tonyd2wild), tonyd2wild/Mistral5-NemoChonk-Nano-4x-RTX3090, commit e892d3a0b749095653b6ca35f31c1ddfb39f8943, Copyright 2026 Tech2wild.
   Apache License 2.0. patches/01-tonyd2wild-4x3090-sm8x.diff is its patches/00-all-sm8x.diff, unmodified.
@@ -18,6 +19,7 @@ This repository contains or modifies work by others:
   Patch 02: sm86_hostar/hostar.py is its patches/hostll/hostar.py (two-rank exchange through mapped host memory) with small
   changes. Patch 03: hostn.py, hoststream.py, hostcut.py and hostpick.py extend that protocol to four ranks and reuse its base
   primitives; sm86_skinny.py is adapted from its patches/skinny86/skinny86.py, including the INT8 path.
+  Patch 04 changes that INT8 path.
 
 - Pull requests to the Mistral fork, in patch 02: #15 by Sifr-Dev (Gated DeltaProduct Householder decode fused in Triton), #21 by
   moritzscheele (GDP log decays and betas in one kernel), #24 by lhl (parser lexer cache). Open when they were taken.

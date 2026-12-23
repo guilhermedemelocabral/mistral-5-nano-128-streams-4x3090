@@ -1,5 +1,5 @@
 {
- "what": "This recipe earlier the same night, when another job on the host took about 43 hardware threads by the end of the second 128-client run and 29 to 43 during the long prompts. The first two closed-loop runs had a calm host.",
+ "what": "Taken for version 1.0. This recipe earlier the same night, when another job on the host took about 43 hardware threads by the end of the second 128-client run and 29 to 43 during the long prompts. The first two closed-loop runs had a calm host.",
  "closed_loop": [
   {
    "clients": 128,

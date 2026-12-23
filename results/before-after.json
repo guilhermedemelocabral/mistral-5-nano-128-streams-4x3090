@@ -1,5 +1,5 @@
 {
- "what": "The same host, weights, settings and night with PLAIN=1 (no packed sums, no gathered prefill, exchanges of up to 1 MiB) and as shipped. The same run name means the same requests in the same order. Between the two the fork was reinstalled with a fix to patch 03 that only acts when MTP is on (decode_query_len), which this recipe does not use. Every window waited for the host to be calm and was dropped and repeated if other jobs used more than 8 hardware threads on average; none had to be repeated (other_jobs_cores_mean is what they used, in threads).",
+ "what": "Version 1.0 of this recipe. The same host, weights, settings and night with PLAIN=1 (no packed sums, no gathered prefill, exchanges of up to 1 MiB) and as shipped. The same run name means the same requests in the same order. Between the two the fork was reinstalled with a fix to patch 03 that only acts when MTP is on (decode_query_len), which this recipe does not use. Every window waited for the host to be calm and was dropped and repeated if other jobs used more than 8 hardware threads on average; none had to be repeated (other_jobs_cores_mean is what they used, in threads).",
  "same_requests": [
   true,
   true,

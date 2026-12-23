@@ -1,5 +1,5 @@
 {
- "what": "vLLM's gsm8k_eval.py, all 1,319 questions, 5-shot, chat endpoint, reasoning effort high, seed 1. min_p was not sent: the server default, 0.005, applied. The three 4-bit runs are on OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored; the 8-bit ones on the official weights, four days earlier, with seeds 1 to 3, TP2xPP2 and MTP 3.",
+ "what": "Taken for version 1.0. vLLM's gsm8k_eval.py, all 1,319 questions, 5-shot, chat endpoint, reasoning effort high, seed 1. min_p was not sent: the server default, 0.005, applied. The three 4-bit runs are on OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored; the 8-bit ones on the official weights, four days earlier, with seeds 1 to 3, TP2xPP2 and MTP 3.",
  "64 slots, 64 at once, 4-bit KV": {
   "accuracy": 0.9704321455648218,
   "invalid_rate": 0.001516300227445034,

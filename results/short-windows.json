@@ -1,5 +1,5 @@
 {
- "what": "Earlier runs with 8 s of warm-up and a 20 s window. Do NOT compare 64 with 128 here: at 128 almost no request ends inside the window (mostly decoding), at 64 a whole wave of new prompts falls in it, and repeated runs reused the prefix cache. Kept because they are the only comparison between these server variants at the same number of requests.",
+ "what": "Taken for version 1.0. Earlier runs with 8 s of warm-up and a 20 s window. Do NOT compare 64 with 128 here: at 128 almost no request ends inside the window (mostly decoding), at 64 a whole wave of new prompts falls in it, and repeated runs reused the prefix cache. Kept because they are the only comparison between these server variants at the same number of requests.",
  "arms": [
   {
    "arm": "64 slots (previous batch mode)",

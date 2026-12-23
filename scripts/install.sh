@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs Mistral's NemoChonk vLLM fork at the pinned commit with the three patches of this repository.
+# Installs Mistral's NemoChonk vLLM fork at the pinned commit with the four patches of this repository.
 #   NEMO_HOME=~/nemochonk-128 ./scripts/install.sh
 # Needs git, uv, an NVIDIA driver, g++ and nvcc (CUDA 13.x) on PATH: the exchange and the small-batch kernels are compiled on
 # first use. NEMO_HOME must be on a Linux filesystem (not NTFS). Running it again resumes: it never patches twice, and it stops

@@ -1,5 +1,5 @@
 {
- "what": "forced-context comparison over 71,955 positions of six agent conversations, top 8 tokens per position, against the original 8-bit-KV server of the day before (TP2xPP2, MTP 1). 8-bit row: 32 slots, MTP on; 4-bit rows: 64 slots, except the last (128).",
+ "what": "forced-context comparison over 71,955 positions of six agent conversations, top 8 tokens per position, against the original 8-bit-KV server of the day before (TP2xPP2, MTP 1). 8-bit row: 32 slots, MTP on; 4-bit rows: 64 slots, except the last two (128).",
  "kv_pool_tokens_with_64_slots": {
   "8-bit": 5727415,
   "4-bit": 8815147
@@ -30,12 +30,19 @@
    "same_top1_percent": 98.05,
    "kl_topk": 0.00448
   },
-  "4-bit KV, INT4 codes, 128 slots (this recipe)": {
+  "4-bit KV, INT4 codes, 128 slots (version 1.0)": {
    "nll_reference": 0.3791,
    "nll": 0.3811,
    "mean_abs_delta_logp": 0.03764,
    "same_top1_percent": 98.07,
    "kl_topk": 0.00449
+  },
+  "4-bit KV, INT4 codes, 128 slots (version 1.1)": {
+   "nll_reference": 0.3791,
+   "nll": 0.3814,
+   "mean_abs_delta_logp": 0.03736,
+   "same_top1_percent": 98.01,
+   "kl_topk": 0.0044
   }
  }
 }

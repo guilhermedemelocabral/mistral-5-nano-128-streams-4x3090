@@ -1,5 +1,5 @@
 {
- "what": "one prompt with a needle, 96 other requests running beside it for about 95 s of its reading, then a second turn",
+ "what": "Taken for version 1.0. one prompt with a needle, 96 other requests running beside it for about 95 s of its reading, then a second turn",
  "prompt_tokens": 939027,
  "first_token_s": 264.758,
  "prefill_tok_s": 3547,

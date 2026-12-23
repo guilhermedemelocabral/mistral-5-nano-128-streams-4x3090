@@ -1,0 +1,401 @@
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index c111ca84..e210000c 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -55,6 +55,12 @@ def hybrid_dbo() -> bool:
+     return os.environ.get("VLLM_HYBRID_DBO", "0") == "1"
+ 
+ 
++def hybrid_dbo_prefill() -> bool:
++    """sm8x patch, opt-in (VLLM_HYBRID_DBO_PREFILL=1): `all-reduce-overlap` takes hybrid models, and splits
++    an eager step that reads prompts, between two of its requests or inside one (`prefill_split_point`)."""
++    return os.environ.get("VLLM_HYBRID_DBO_PREFILL", "0") == "1"
++
++
+ EPLBCommunicatorBackend = Literal[
+     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
+ ]
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 599181d9..96e82d54 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -59,7 +59,12 @@ from .model import ModelConfig
+ from .model_share import ModelShareConfig
+ from .observability import ObservabilityConfig
+ from .offload import OffloadConfig
+-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, hybrid_dbo
++from .parallel import (
++    ALL2ALL_TIMEOUT_BACKENDS,
++    ParallelConfig,
++    hybrid_dbo,
++    hybrid_dbo_prefill,
++)
+ from .profiler import ProfilerConfig
+ from .reasoning import ReasoningConfig
+ from .scheduler import SchedulerConfig
+@@ -3863,16 +3868,21 @@ class VllmConfig:
+             or model_config.is_encoder_decoder
+         ):
+             unsupported.append("dual batch overlap with multimodal models")
+-        # sm8x patch, opt-in: the TP overlap splits plain decode steps of a hybrid model.
+-        # Recurrent state of a prompt cut in two, or of drafts, is not handled.
+-        hybrid_decode = (
+-            hybrid_dbo()
+-            and schedule == "all-reduce-overlap"
++        # sm8x patch, opt-in: the TP overlap splits plain decode steps of a hybrid model, and
++        # steps that read prompts, also inside a prompt. Recurrent state of drafts is not handled.
++        hybrid_halves = (
++            schedule == "all-reduce-overlap"
+             and self.speculative_config is None
+-            and parallel_config.dbo_prefill_token_threshold
+-            > self.scheduler_config.max_num_batched_tokens
++            and (
++                hybrid_dbo_prefill()
++                or (
++                    hybrid_dbo()
++                    and parallel_config.dbo_prefill_token_threshold
++                    > self.scheduler_config.max_num_batched_tokens
++                )
++            )
+         )
+-        if model_config is not None and model_config.is_hybrid and not hybrid_decode:
++        if model_config is not None and model_config.is_hybrid and not hybrid_halves:
+             unsupported.append("dual batch overlap with hybrid models")
+         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+             # DBO captures FULL graphs only.
+diff --git a/vllm/model_executor/kernels/linear/sm86_skinny.py b/vllm/model_executor/kernels/linear/sm86_skinny.py
+index 2da246ca..944de9ed 100644
+--- a/vllm/model_executor/kernels/linear/sm86_skinny.py
++++ b/vllm/model_executor/kernels/linear/sm86_skinny.py
+@@ -11,6 +11,7 @@ without a plan use the regular linear path.
+ 
+ `VLLM_SM86_SKINNY=1` turns it on; `VLLM_SM86_SKINNY_PLANS` points to another table. `VLLM_SM86_SKINNY_MAX_ROWS`
+ (32 to 128, default 32) lets bigger batches run too, in slices of up to 32 rows (64 for shapes with a plan for that).
++`VLLM_SM86_W8_SCALED_WEIGHT=1`: batches too big for this kernel put the INT8 scale into the converted weight.
+ """
+ 
+ import json
+@@ -21,8 +22,10 @@ import torch.nn.functional as F
+ 
+ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+ from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
+ 
+ ENABLED = os.environ.get("VLLM_SM86_SKINNY", "0") == "1"
++SCALED_WEIGHT = os.environ.get("VLLM_SM86_W8_SCALED_WEIGHT", "0") == "1"
+ MAX_M = 32
+ MAX_ROWS = min(max(int(os.environ.get("VLLM_SM86_SKINNY_MAX_ROWS", "32")), MAX_M), 128)
+ _MAX_TILES = 1 << 14
+@@ -205,11 +208,33 @@ def skinny_gemm_w8(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, cfg: t
+     return skinny_gemm(x, q, cfg, scale=scale)
+ 
+ 
++def _scaled_weight(q: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
++    """The real weight, rounded once: one pass over it instead of a conversion and a pass over the output."""
++    return torch.mul(q, scale[:, None], out=torch.empty(q.shape, dtype=dtype, device=q.device))
++
++
++_HELD: dict[int, torch.Tensor] = {}
++
++
++def _weight_for_halves(q: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
++    """With the step split in two (DBO), the second half takes the weight the first one converted. Both halves
++    compute on one stream, in order, so the weight is ready; it is let go as soon as it is taken."""
++    if not dbo_enabled():
++        return _scaled_weight(q, scale, dtype)
++    if dbo_current_ubatch_id() == 0:
++        w = _HELD[id(q)] = _scaled_weight(q, scale, dtype)
++        return w
++    w = _HELD.pop(id(q), None)
++    return _scaled_weight(q, scale, dtype) if w is None else w
++
++
+ def sm86_skinny_w8_linear(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+     if ENABLED and x.is_cuda:
+         _warm_up(x.device)
+     if x.is_cuda and x.stride(1) == 1 and (y := skinny_rows(x, q, scale=scale)) is not None:
+         return y
++    if SCALED_WEIGHT:
++        return F.linear(x, _weight_for_halves(q, scale, x.dtype))
+     # Integers up to 127 are exact in bf16, so only the output rounds.
+     return F.linear(x, q.to(x.dtype)).mul_(scale)
+ 
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/merged_reduce.py b/vllm/models/mistral/mistral_large5/nvidia/merged_reduce.py
+index 673d801c..1ca95101 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/merged_reduce.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/merged_reduce.py
+@@ -12,8 +12,13 @@ import os
+ 
+ import torch
+ 
+-from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
+ from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.worker.ubatching import (
++    dbo_enabled,
++    dbo_switch_to_comm_sync,
++    dbo_yield_and_switch_from_comm_to_compute,
++)
+ 
+ ENABLED = os.environ.get("VLLM_ML5_MERGE_REDUCE", "0") == "1"
+ 
+@@ -26,9 +31,22 @@ def max_bytes() -> int:
+ MAX_BYTES = max_bytes()
+ 
+ 
++def reduce_in_one_turn(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """The two exchanges of a microbatch's block, back to back, for one hand-off: between two of them the other half would
++    have nothing to compute. `b`, the experts' output, is in the scratch that both halves share: it leaves it first."""
++    comm = get_tp_group().device_communicator
++    b = b.clone()
++    dbo_switch_to_comm_sync("all-reduce-overlap")
++    out = comm.all_reduce(a), comm.all_reduce(b)
++    dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
++    return out
++
++
+ def reduce_together(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+     """TP sums of `a` and `b` ([n, *], same dtype), in one exchange when small."""
+     if (a.nbytes + b.nbytes) > MAX_BYTES:
++        if dbo_enabled("all-reduce-overlap"):
++            return reduce_in_one_turn(a, b)
+         return tensor_model_parallel_all_reduce(a), tensor_model_parallel_all_reduce(b)
+     # One tensor after the other, not row by row: the results are then views of the reduced buffer.
+     # Every row of the exchange belongs to one token: a packed one (sm86_hostar/hostpack.py) keeps them apart.
+diff --git a/vllm/v1/worker/gpu/dp_utils.py b/vllm/v1/worker/gpu/dp_utils.py
+index 07f39019..f48847ba 100644
+--- a/vllm/v1/worker/gpu/dp_utils.py
++++ b/vllm/v1/worker/gpu/dp_utils.py
+@@ -10,7 +10,7 @@ import torch.distributed as dist
+ from vllm.config import ParallelConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.config.fault_tolerance import ft_tp_barrier_required
+-from vllm.config.parallel import hybrid_dbo
++from vllm.config.parallel import hybrid_dbo, hybrid_dbo_prefill
+ from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+ from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+ from vllm.v1.worker.gpu.cudagraph_utils import (
+@@ -245,6 +245,7 @@ def dispatch_cg_and_sync_dp(
+     uniform_decode: bool = False,
+     allow_skip_drafts: bool = False,
+     dp_sync_state: DPSyncState | None = None,
++    reads_prompts: bool = False,
+ ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
+     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
+ 
+@@ -280,6 +281,8 @@ def dispatch_cg_and_sync_dp(
+         allow_skip_drafts: Whether this rank allows skipping drafts, because
+             none of its requests can use this step's drafts. Agreed across ranks
+             (all must allow it) into `DPSyncState.skip_drafts`.
++        reads_prompts: sm8x patch: whether this is a real step with prompt tokens, which
++            `hybrid_dbo_prefill` splits.
+         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
+             Must come from a batch with this same padded `num_tokens` and the
+             same `uniform_token_count`; `num_reqs` may differ, as neither
+@@ -325,8 +328,16 @@ def dispatch_cg_and_sync_dp(
+                 parallel_config, num_tokens, uniform_decode=uniform_decode
+             )
+         ):
+-            if hybrid_dbo():
+-                if batch_desc.cg_mode == CUDAGraphMode.FULL:
++            if hybrid_dbo() or hybrid_dbo_prefill():
++                if (
++                    hybrid_dbo_prefill()
++                    and reads_prompts
++                    and batch_desc.cg_mode == CUDAGraphMode.NONE
++                ):
++                    batch_desc = replace(
++                        batch_desc, num_ubatches=get_num_ubatches(parallel_config)
++                    )
++                elif hybrid_dbo() and batch_desc.cg_mode == CUDAGraphMode.FULL:
+                     assert cudagraph_manager is not None
+                     split = cudagraph_manager.dispatch(
+                         num_reqs,
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index d74e12aa..e6d58d20 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -110,6 +110,11 @@ class InputBatch:
+     # [num_reqs] only populated for non-dummy pipeline-parallel batches.
+     max_seq_len_np: np.ndarray | None = None
+ 
++    # sm8x patch: set on a microbatch, whose `seq_lens` stop at its last token: the requests'
++    # lengths after the whole step. They pick the recurrent state's block: the step moved the
++    # state there, and both halves of a request cut in two run on it, one after the other.
++    state_seq_lens: torch.Tensor | None = None
++
+     # Longest query the batch may contain. Set when a cudagraph descriptor promises
+     # a query length this batch's own split does not reach, so attention metadata
+     # stays valid for every replay the graph serves.
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 9f3133cb..28fdf99a 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2041,6 +2041,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             ),
+             uniform_decode=uniform_tok_count == self.decode_query_len,
+             allow_skip_drafts=scheduler_output.skip_drafts,
++            reads_prompts=batch_req_state is not None and batch_req_state.has_prefill,
+         )
+ 
+         if batch_desc.num_tokens == 0:
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index ab14338e..5f92a98a 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -330,9 +330,13 @@ class MambaHybridModelState(DefaultModelState):
+                         builder = group.get_metadata_builder(ubatch_idx)
+                         if hasattr(builder, "mamba_aligned_state_indices"):
+                             aligned_index_builders.append((group_idx, builder))
++                        else:  # finds the block from a microbatch's truncated lengths
++                            assert input_batch.state_seq_lens is None
+                 if aligned_index_builders:
+                     all_group_indices = ctx.compute_aligned_state_indices(
+-                        input_batch.seq_lens,
++                        input_batch.seq_lens
++                        if input_batch.state_seq_lens is None
++                        else input_batch.state_seq_lens,
+                         num_reqs,
+                         first_row=input_batch.first_req,
+                     )
+diff --git a/vllm/v1/worker/gpu/ubatch_utils.py b/vllm/v1/worker/gpu/ubatch_utils.py
+index 494a135b..278a2c72 100644
+--- a/vllm/v1/worker/gpu/ubatch_utils.py
++++ b/vllm/v1/worker/gpu/ubatch_utils.py
+@@ -3,7 +3,7 @@
+ """Microbatching (DBO) helpers for the V2 GPU model runner."""
+ 
+ import threading
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ from contextlib import ExitStack
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, Any, NamedTuple
+@@ -12,6 +12,7 @@ import numpy as np
+ import torch
+ 
+ from vllm.config import CUDAGraphMode, VllmConfig
++from vllm.config.parallel import hybrid_dbo_prefill
+ from vllm.distributed import get_dcp_group, get_tp_group
+ from vllm.forward_context import (
+     DPMetadata,
+@@ -22,6 +23,7 @@ from vllm.forward_context import (
+ from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
++from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+ from vllm.utils.torch_utils import current_stream
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+@@ -54,8 +56,42 @@ class UBatchState(NamedTuple):
+     forward_contexts: list[ForwardContext]
+ 
+ 
++# The recurrent layers' prefill emits its states every this many tokens of a query, so a resume
++# point keeps its place in the second half of a query cut at a multiple of it.
++_SPLIT_GRID = FLA_CHUNK_SIZE
++
++
++def prefill_split_point(
++    num_scheduled_tokens: np.ndarray,
++    checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None,
++) -> int:
++    """sm8x patch: tokens of the first half of a step that reads prompts: the point nearest its
++    middle between two requests, or inside one on the grid of the states its prefill emits.
++
++    The first half leaves the recurrent state of a request cut in two where the second one starts
++    from (see `InputBatch.state_seq_lens`). A cut never lands on one of the request's resume points
++    (`checkpoints`, by row): the first half would have to emit the state after its last token, and
++    the second one before its first.
++    """
++    ends = np.cumsum(num_scheduled_tokens, dtype=np.int64)
++    total = int(ends[-1])
++    points = ends[:-1].tolist()
++    row = int(np.searchsorted(2 * ends, total, side="right"))
++    start, stop = int(ends[row - 1]) if row else 0, int(ends[row])
++    taken = {rows[row][0] for rows in (checkpoints or {}).values() if row in rows}
++    points += [
++        start + offset
++        for offset in range(_SPLIT_GRID, stop - start, _SPLIT_GRID)
++        if offset not in taken
++    ]
++    return min(points, key=lambda point: abs(2 * point - total))
++
++
+ def create_ubatch_slices(
+-    input_batch: InputBatch, num_ubatches: int, uniform_token_count: int | None = None
++    input_batch: InputBatch,
++    num_ubatches: int,
++    uniform_token_count: int | None = None,
++    split_point: int | None = None,
+ ) -> UBatchSlices:
+     """Split a DP-padded batch into the slices its microbatches run on.
+ 
+@@ -67,10 +103,13 @@ def create_ubatch_slices(
+ 
+     A uniform batch of multi-token queries (spec decode verification) is split
+     on a request boundary instead, so each microbatch stays a uniform decode.
+-    `uniform_token_count` must be agreed across DP ranks.
++    `uniform_token_count` must be agreed across DP ranks. `split_point`, if given, wins.
+     """
+-    split_point = None
+-    if uniform_token_count is not None and uniform_token_count > 1:
++    if (
++        split_point is None
++        and uniform_token_count is not None
++        and uniform_token_count > 1
++    ):
+         num_tokens = input_batch.num_tokens_after_padding
+         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
+         if reqs_per_ubatch > 0:
+@@ -187,6 +226,7 @@ def _slice_input_batch(
+         num_reqs=num_reqs,
+         num_reqs_after_padding=num_reqs_padded,
+         first_req=input_batch.first_req + req_start,
++        state_seq_lens=input_batch.seq_lens[req_start:req_stop],
+         idx_mapping=input_batch.idx_mapping[req_start:req_stop],
+         idx_mapping_np=input_batch.idx_mapping_np[req_start:req_stop],
+         num_scheduled_tokens=num_scheduled_tokens,
+@@ -218,6 +258,27 @@ def _slice_input_batch(
+         ),
+         max_seq_len_np=None,
+         fast_prefill=None,
++        # sm8x patch: the checkpoints are kept by row of the batch, each at an offset into the
++        # row's query; one of a request cut in two goes to the half that has it.
++        mamba_prefill_checkpoints=(
++            None
++            if input_batch.mamba_prefill_checkpoints is None
++            else {
++                group: {
++                    row - req_start: (offset - skipped, state)
++                    for row, (offset, state) in rows.items()
++                    if req_start <= row < req_stop
++                    and (
++                        skipped := max(
++                            0, tok_start - int(input_batch.query_start_loc_np[row])
++                        )
++                    )
++                    < offset
++                    < tok_stop - int(input_batch.query_start_loc_np[row])
++                }
++                for group, rows in input_batch.mamba_prefill_checkpoints.items()
++            }
++        ),
+     )
+ 
+ 
+@@ -399,8 +460,13 @@ class UBatchRunner:
+             if cg_mode == CUDAGraphMode.FULL or dp_sync_state is None
+             else dp_sync_state.uniform_token_count
+         )
++        split_point = None
++        if cg_mode == CUDAGraphMode.NONE and hybrid_dbo_prefill():
++            split_point = prefill_split_point(
++                input_batch.num_scheduled_tokens, input_batch.mamba_prefill_checkpoints
++            )
+         ubatch_slices = create_ubatch_slices(
+-            input_batch, self.num_ubatches, uniform_token_count
++            input_batch, self.num_ubatches, uniform_token_count, split_point
+         )
+ 
+         attn_metadata = []

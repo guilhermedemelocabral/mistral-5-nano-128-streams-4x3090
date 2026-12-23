@@ -10,11 +10,11 @@ This repository contains or modifies work by others:
   16916ca8d880553d3fa46e40715654c1b6d2f2c3, and vLLM, https://github.com/vllm-project/vllm. Apache License 2.0.
   The files in patches/ are modifications to that code and contain excerpts of it as diff context.
 
-- tonyd2wild/Mistral5-NemoChonk-Nano-4x-RTX3090, commit e892d3a0b749095653b6ca35f31c1ddfb39f8943, Copyright 2026 Tech2wild.
+- @tonyd2wild, tonyd2wild/Mistral5-NemoChonk-Nano-4x-RTX3090, commit e892d3a0b749095653b6ca35f31c1ddfb39f8943, Copyright 2026 Tech2wild.
   Apache License 2.0. patches/01-tonyd2wild-4x3090-sm8x.diff is its patches/00-all-sm8x.diff, unmodified.
   scripts/install.sh is adapted from its install script, and the engine flags in scripts/serve.sh follow its serve script.
 
-- lulakien/qwen4-35b-a3b-2x3090, commit 40e5cb27f43a0668a15732ddcb48baac0c4c070c. Apache License 2.0.
+- @lulakien, lulakien/qwen4-35b-a3b-2x3090, commit 40e5cb27f43a0668a15732ddcb48baac0c4c070c. Apache License 2.0.
   Patch 02: sm86_hostar/hostar.py is its patches/hostll/hostar.py (two-rank exchange through mapped host memory) with small
   changes. Patch 03: hostn.py, hoststream.py, hostcut.py and hostpick.py extend that protocol to four ranks and reuse its base
   primitives; sm86_skinny.py is adapted from its patches/skinny86/skinny86.py, including the INT8 path.
